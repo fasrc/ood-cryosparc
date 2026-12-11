@@ -21,6 +21,7 @@ The CryoSPARC master can be accessed from a browser inside an OOD Remote Desktop
 - Provides launch-form controls for partition, memory, cores, GPUs, wall time, reservation, and Slurm account
 - Uses a Apptainer image built from the CryoSPARC master and worker tarballs
 - Supports a persistent user-selected CryoSPARC database path
+- Backs up and upgrades a database last used by CryoSPARC v4, and reports the backup's location and size on the session page until it's deleted
 - Shows connection instructions for OOD Remote Desktop and local SSH tunneling workflows
 - Creates or updates the CryoSPARC user account for the active OOD user
 
@@ -104,7 +105,7 @@ Edit [template/script.sh.erb](template/script.sh.erb) and update these site-spec
 
 | Value | Current value | Change to |
 |-------|---------------|-----------|
-| `apptainer_image` | `/n/sw/apptainer_images/OOD/cryosparc/cryosparc_v4.7.1.sif` | Absolute path to your built CryoSPARC SIF image |
+| `apptainer_image` | `/n/sw/apptainer_images/OOD/cryosparc/cryosparc_v5.1.3.sif` | Absolute path to your built CryoSPARC SIF image |
 | `email` domain | `${USER}@fas.rc` | Your site's CryoSPARC user email convention |
 
 #### template/before.sh.erb Values
@@ -113,7 +114,7 @@ Edit [template/before.sh.erb](template/before.sh.erb) if your site needs a diffe
 
 | Value | Current value | Change to |
 |-------|---------------|-----------|
-| `find_port` range | `7000 11000` | An allowed local port range for your environment |
+| `find_port_block` range | `7000 11000` | An allowed local port range for your environment; the app needs 10 consecutive free ports (`port` through `port + 9`) within it |
 
 #### view.html.erb Values
 
@@ -132,7 +133,7 @@ The app sets the following container environment variables from [template/script
 |----------|----------|-------------|
 | `APPTAINERENV_CRYOSPARC_LICENSE_ID` | Yes | CryoSPARC license ID from the launch form |
 | `APPTAINERENV_CRYOSPARC_DB_PATH` | Yes | User-selected database path plus `/cryosparc_db` |
-| `APPTAINERENV_CRYOSPARC_BASE_PORT` | Yes | Base port selected by OOD; CryoSPARC uses this port through `port + 7` |
+| `APPTAINERENV_CRYOSPARC_BASE_PORT` | Yes | Base port selected by OOD; CryoSPARC uses this port through `port + 9` |
 | `APPTAINERENV_CRYOSPARC_USE_GPU` | Yes | Set automatically from the Slurm GPU allocation |
 | `APPTAINER_NV` | Yes, for GPU jobs | Enables NVIDIA passthrough when GPUs are requested |
 | `APPTAINER_BIND` | Yes | Binds a temporary directory and the CryoSPARC run directory into the container |
@@ -158,6 +159,15 @@ To verify the app launches:
 3. Confirm the selected database folder is writable and is available from the compute node.
 4. Confirm the selected port range in [template/before.sh.erb](template/before.sh.erb) is allowed in your environment.
 
+### Upgrading a CryoSPARC v4 database
+
+CryoSPARC v5 won't start on a database last used by CryoSPARC v4 until `cryosparcm upgrade` migrates it, and the migration is one-way. On the first launch with such a database, the app:
+
+1. Backs up the database with `cryosparcm database backup` to `cryosparc_v4_backup/` in the selected database folder.
+2. Runs `cryosparcm upgrade --yes`. This launch takes longer than usual, depending on the database size.
+
+The session page and `output.log` show the backup's path and size on every launch until the backup is deleted. It's only needed to go back to CryoSPARC v4. If the upgrade fails (e.g., the database fails CryoSPARC's validation), the session ends, the backup is kept, and `output.log` shows CryoSPARC's errors.
+
 ### SSH tunnel command does not connect
 
 1. Confirm the login host in [view.html.erb](view.html.erb) matches your site.
@@ -176,6 +186,8 @@ To verify the app launches:
 1. Confirm the user is logging in with the email shown on the session page.
 2. Confirm the password matches the value entered in the launch form.
 3. Check `output.log` for `cryosparcm createuser`, `resetpassword`, or `updateuser` errors.
+
+If the first login after a launch returns to the login page but the second one works, check the CryoSPARC database folder's `run/app.log` for `App session not found`. CryoSPARC's login code doesn't wait for the new session to be saved to the database before it checks for it, and the first write after the database starts can be slow on network storage. `template/script.sh.erb` writes a dummy session at startup to absorb that delay; `output.log` shows how long the `app_sessions warm-up write`s took.
 
 ## Testing
 
@@ -237,7 +249,7 @@ This app expects a CryoSPARC container image built from the CryoSPARC master and
 After obtaining a [CryoSPARC license](https://cryosparc.com/download), download the master and worker tarballs.
 
 ```bash
-version=4.7.1
+version=5.1.3
 license_id=...CRYOSPARC_LICENSE_ID...
 curl -o cryosparc-master_v${version}.tar.gz -L https://get.cryosparc.com/download/master-v${version}/${license_id}
 curl -o cryosparc-worker_v${version}.tar.gz -L https://get.cryosparc.com/download/worker-v${version}/${license_id}

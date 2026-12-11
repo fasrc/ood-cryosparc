@@ -1,5 +1,28 @@
-# Find available port to run server on
-port=$(find_port localhost 7000 11000 )
+# On SIGTERM from Slurm at session end (Delete button or walltime), run clean_up (which
+# sources clean.sh to let script.sh stop CryoSPARC cleanly) instead of exiting at once.
+trap 'clean_up 143' TERM
+
+# Echo a random base port in [min_port, max_port - count + 1] for which ports base through
+# base + count - 1 are all free on host (uses OOD's port_used helper, like find_port).
+find_port_block() {
+  local -r host=$1 min_port=$2 max_port=$3 count=$4
+  local base offset
+  for base in $(shuf -i "${min_port}-$((max_port - count + 1))")
+  do
+    for ((offset = 0; offset < count; offset++))
+    do
+      port_used "${host}:$((base + offset))" && continue 2
+    done
+    echo "${base}"
+    return 0
+  done
+  echo "error: no ${count} consecutive free ports in ${min_port}..${max_port}" >&2
+  return 1
+}
+
+# CryoSPARC v5 listens on ${port} through ${port}+9 (the *_port properties in
+# models/settings.py: app, database, API, ..., job debug).
+port=$(find_port_block localhost 7000 11000 10) || clean_up 1
 
 echo "The hostname is: $host"
 echo "The port is: $port"

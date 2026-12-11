@@ -1,6 +1,10 @@
 # Job submission configuration file
 batch_connect:
   template: "basic"
+  # Set in template/after.sh; shown on the session card by view.html.erb
+  conn_params:
+    - backup_dir
+    - backup_size
 script:
   reservation_id: <%= custom_reservation %>
   native:

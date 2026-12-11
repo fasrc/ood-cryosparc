@@ -8,13 +8,12 @@ readonly apptainer_image=/n/sw/singularity_images/OOD/cryosparc/cryosparc_v4.7.1
 export APPTAINERENV_CRYOSPARC_LICENSE_ID="<%= context.cryosparc_license %>"
 export APPTAINERENV_CRYOSPARC_DB_ENABLE_AUTH=false
 export APPTAINERENV_CRYOSPARC_FORCE_HOSTNAME=true
-export APPTAINERENV_CRYOSPARC_BASE_PORT=${port} # ${port}...${port}+7 will be used
+export APPTAINERENV_CRYOSPARC_BASE_PORT=${port} # ${port}...${port}+9 will be used (see before.sh.erb)
 export APPTAINERENV_CRYOSPARC_DEVELOP=false
 export APPTAINERENV_CRYOSPARC_INSECURE=false
 export APPTAINERENV_CRYOSPARC_CLICK_WRAP=true
-# Prefer the CryoSPARC worker environment's libstdc++: Rocky 8's older system
-# libstdc++ lacks GLIBCXX_3.4.29, which llvmlite requires after CUDA imports.
-export APPTAINERENV_LD_LIBRARY_PATH=/opt/cryosparc_worker/deps/anaconda/envs/cryosparc_worker_env/lib
+# NOTE: CRYOSPARC_MONGO_FCV is set in Apptainer.def %environment (it depends on the
+# bundled MongoDB version); setting APPTAINERENV_CRYOSPARC_MONGO_FCV here would override it.
 if [ ${SLURM_GPUS:-0} -gt 0 ]
 then
   export APPTAINERENV_CRYOSPARC_USE_GPU=true
@@ -53,9 +52,98 @@ cryosparcw() {
   apptainer exec instance://cryosparc cryosparcw "$@"
 }
 
+# `cryosparcm start database` returns once supervisord has spawned mongod, but mongod can
+# take minutes to start listening on network storage (crash recovery, or adjusting table
+# settings on a database last used with FCV 3.6 / CryoSPARC v4), and
+# `cryosparcm database fixport` fails immediately if it can't connect.
+wait_for_database() {
+  local -r db_port=$((APPTAINERENV_CRYOSPARC_BASE_PORT + 1))
+  local -r timeout_s=600
+  local -r start_s=${SECONDS}
+  until (exec 3<>"/dev/tcp/$(uname -n)/${db_port}") 2>/dev/null
+  do
+    if (( SECONDS - start_s >= timeout_s ))
+    then
+      echo "CryoSPARC database not accepting connections on port ${db_port} after ${timeout_s}s" >&2
+      tail -n 30 "${cryosparc_user_path}/run/database.log" >&2
+      return 1
+    fi
+    sleep 5
+  done
+}
+
+# Run mongo shell JavaScript once the database is primary (~2 s after fixport).
+mongo_eval() {
+  cryosparcm mongo --quiet --eval "
+    assert.soon(function() { return db.isMaster().ismaster; }, 'database did not become primary', 60000);
+    $1"
+}
+
+# CryoSPARC's login handler saves the new web session to MongoDB without waiting for the
+# write, then immediately asks the API to look the session up. The first write to the
+# sessions collection after mongod starts is slow with the database on network storage,
+# so the first login after every start lost that race ("App session not found" in
+# run/app.log) and the browser returned to the login page. Write (and delete) a dummy
+# session to pay that cost here; the timings show whether the first write is still slow.
+warm_up_app_sessions() {
+  mongo_eval '
+    var id = "ood-warmup-" + ObjectId().str;
+    for (var i = 1; i <= 2; i++) {
+      var start = Date.now();
+      db.app_sessions.updateOne({_id: id}, {$set: {session: "{}", expires: new Date(0)}}, {upsert: true});
+      print("app_sessions warm-up write " + i + ": " + (Date.now() - start) + " ms");
+    }
+    db.app_sessions.deleteOne({_id: id});'
+}
+
+# CryoSPARC v5 won't start on a database last used by v4 until `cryosparcm upgrade`
+# migrates it, which is one-way, so back the database up first.
+readonly v4_backup_dir=${cryosparc_user_path}/cryosparc_v4_backup
+backup_and_upgrade_database() {
+  mkdir -p "${v4_backup_dir}"
+  cryosparcm database backup --output "${v4_backup_dir}"
+  if ! cryosparcm upgrade --yes
+  then
+    echo "CryoSPARC database upgrade failed; the pre-upgrade backup is in ${v4_backup_dir}" >&2
+    report_v4_backup
+    return 1
+  fi
+}
+
+# While the pre-upgrade backup exists, report its path and size prominently on every
+# launch: in this log, and on the OOD session card via a file in the session directory
+# that after.sh reads into connection.yml (conn_params in submit.yml.erb).
+readonly backup_info_file=$(dirname "$0")/cryosparc_backup.tsv
+report_v4_backup() {
+  [ -d "${v4_backup_dir}" ] || return 0
+  local -r size=$(du -sh "${v4_backup_dir}" | cut -f1)
+  printf '%s\t%s\n' "${v4_backup_dir}" "${size}" >| "${backup_info_file}"
+  cat <<EOF
+################################################################################
+# Backup of your CryoSPARC v4 database, made before upgrading it to v5:
+#   ${v4_backup_dir} (${size})
+# It's only needed to go back to CryoSPARC v4; delete it to free the space:
+#   rm -r '${v4_backup_dir}'
+################################################################################
+EOF
+}
+
 # An instance is used to support sites that use non-setuid mode, to avoid
 # squashfuse_ll terminating prematurely when supervisord daemonizes
 apptainer instance start "${apptainer_image}" cryosparc
+
+# Stop CryoSPARC cleanly whenever this script exits, including on the SIGTERM relayed by
+# clean.sh at session end; otherwise Slurm SIGKILLs mongod along with the job, and the
+# next session's mongod must run crash recovery before it accepts connections.
+stop_cryosparc() {
+  trap - EXIT
+  trap ':' INT TERM # don't let a second signal interrupt the shutdown
+  set +o errexit
+  cryosparcm stop
+  apptainer instance stop cryosparc
+}
+trap stop_cryosparc EXIT
+trap 'exit 143' INT TERM
 
 if [ ! -e "${APPTAINERENV_CRYOSPARC_DB_PATH}" ]
 then
@@ -66,6 +154,7 @@ fi
 
 if ${new_db}
 then
+  report_v4_backup # e.g., the old database was removed but its backup kept
   cryosparcm start
   # initial setup for new database
   # Add a user account for the webapp (admin user by default)
@@ -76,11 +165,31 @@ then
     --firstname "${APPTAINERENV_USER}" \
     --lastname "${APPTAINERENV_USER}"  
 else
-# adapted from `cryosparcm changeport``
+  # adapted from v5 `cryosparcm changeport`. The replica set member is stored as
+  # localhost:<db port>, and the port changes every session, so always fix it
+  # (idempotent; checking first costs ~1 min of retries when the port has changed).
   cryosparcm start database
-  cryosparcm checkdb > /dev/null 2>&1 || echo "Reconfiguring database." && cryosparcm fixdbport
+  wait_for_database
+  cryosparcm database fixport
+  running_version=$(mongo_eval 'var c = db.config.findOne({name: "running_version"}); print(c ? c.value : "");' | tail -n 1)
+  if [[ ${running_version} =~ ^v[0-4]\. ]]
+  then
+    backup_and_upgrade_database
+  fi
+  # Raise the FCV (CRYOSPARC_MONGO_FCV, see Apptainer.def) only once the database is
+  # v5-only, and before `restart`: `cryosparcm start` also sets it, but only after the
+  # shutdown in `restart` would already have downgraded the data files. A no-op once at
+  # this FCV.
+  mongo_fcv=$(apptainer exec instance://cryosparc sh -c 'echo "${CRYOSPARC_MONGO_FCV:-}"')
+  if [ -z "${mongo_fcv}" ]
+  then
+    echo "CRYOSPARC_MONGO_FCV is not set in ${apptainer_image}; rebuild it from Apptainer.def" >&2
+    exit 1
+  fi
+  mongo_eval "assert.commandWorked(db.adminCommand({setFeatureCompatibilityVersion: '${mongo_fcv}'}));"
+  report_v4_backup
   cryosparcm restart
-  cryosparcm checkdb
+  cryosparcm database check
 
   if cryosparcm listusers | grep -w "${email}"
   then
@@ -102,14 +211,15 @@ else
   fi
 fi
 
+warm_up_app_sessions || echo "Warning: app_sessions warm-up failed; the first CryoSPARC login may return to the login page (log in again)" >&2
 
-# "cryosparw connect --update" doesn't work if the hostname has changed
-cryosparcm cli 'remove_scheduler_lane("default")'
-cryosparcw connect --ssdpath=/tmp --master $(uname -n) --worker $(uname -n) --port ${APPTAINERENV_CRYOSPARC_BASE_PORT}
-# Restrict CPU & memory to Slurm-allocated amount.
-# Can only be set with --update, not on initial connect:
-# https://discuss.cryosparc.com/t/error-assigning-cpus-to-worker/9875/3
-cryosparcw connect --ssdpath=/tmp --master $(uname -n) --worker $(uname -n) --port ${APPTAINERENV_CRYOSPARC_BASE_PORT} --update --cpus ${SLURM_CPUS_PER_TASK} --rams $((SLURM_MEM_PER_NODE/8000))
+# Each session runs on a different node, so drop the "default" lane (and the stale
+# worker from the previous session's hostname) before connecting this node.
+# v5 `cryosparcm cli` evaluates against the REST API client (`api`); guard against the
+# lane not existing yet (new database), since remove_lane raises NotFound in that case.
+cryosparcm cli '[api.resources.remove_lane(l.name) for l in api.resources.find_lanes() if l.name == "default"]'
+# Restrict CPU & memory to Slurm-allocated amount (v5 accepts these on initial connect)
+cryosparcw connect --ssdpath=/tmp --master $(uname -n) --worker $(uname -n) --port ${APPTAINERENV_CRYOSPARC_BASE_PORT} --cpus ${SLURM_CPUS_PER_TASK} --rams $((SLURM_MEM_PER_NODE/8000))
 
 
 # https://guide.cryosparc.com/setup-configuration-and-management/software-system-guides/guide-installation-testing-with-cryosparcm-test
@@ -124,4 +234,6 @@ APPTAINERENV_TERM=dumb cryosparcm test install
 cryosparcm status
 
 # TODO: wait until cryosparcm's python process exits instead
-sleep infinity
+# (backgrounded so the TERM trap runs immediately rather than after sleep exits)
+sleep infinity &
+wait $!

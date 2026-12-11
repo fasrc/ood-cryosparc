@@ -5,7 +5,7 @@ Bootstrap: docker
 From: docker.io/rockylinux/rockylinux:8.10-ubi
 
 %arguments
-    cryosparc_version=4.7.1
+    cryosparc_version=5.1.3
 
 %files
     ./cryosparc-master_v{{ cryosparc_version }}.tar.gz /
@@ -13,6 +13,26 @@ From: docker.io/rockylinux/rockylinux:8.10-ubi
 
 %environment
     export PATH=/opt/cryosparc_master/bin:/opt/cryosparc_worker/bin:${PATH}
+    # Prefer the CryoSPARC worker environment's libstdc++: llvmlite requires
+    # GLIBCXX_3.4.30, but Rocky 8's /lib64/libstdc++.so.6 stops at 3.4.25 and
+    # otherwise gets loaded first via host CUDA libraries (--nv).
+    # Runs before Apptainer appends /.singularity.d/libs (99-base.sh); an
+    # APPTAINERENV_LD_LIBRARY_PATH set at runtime would replace this value.
+    export LD_LIBRARY_PATH=/opt/cryosparc_worker/.pixi/envs/worker/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
+    # The CryoSPARC install in this image is owned by root (fakeroot build) and
+    # read-only, so v5's "only the installation owner may run this command" check
+    # would reject every user; bypass it (users run their own instance + database).
+    export CRYOSPARC_FORCE_USER=true
+    # CryoSPARC v5 bundles MongoDB 4.0 but keeps featureCompatibilityVersion at 3.6
+    # (mongo_fcv in models/settings.py). With FCV 3.6, every clean mongod shutdown
+    # "downgrades" the data files (re-enabling logging on every table) and the next
+    # start undoes it; each takes 1-2 min on network storage, but `cryosparcm start`
+    # allows its temporary mongod ~70 s. template/script.sh.erb raises the FCV only
+    # once the database is v5-only (after backing up and upgrading a v4 database).
+    # When changing cryosparc_version, check the bundled mongod version and the
+    # mongo_fcv default: FCV must be one the bundled mongod supports (e.g., 4.4 can't
+    # run at FCV 4.0). template/script.sh.erb reads this value from the container.
+    export CRYOSPARC_MONGO_FCV=4.0
 
 %post
     dnf install -y zip
@@ -33,13 +53,23 @@ From: docker.io/rockylinux/rockylinux:8.10-ubi
     for dist in master worker
     do
       (
-        export CRYOSPARC_ROOT_DIR=/opt/cryosparc_${dist}
-        export CRYOSPARC_CONDA_ENV="cryosparc_${dist}_env"
-        /opt/cryosparc_${dist}/check_install_deps.sh
+        # CryoSPARC v5 replaced check_install_deps.sh + the deps/anaconda conda env
+        # with install/install_deps.sh, which unpacks a conda-pack'd env into
+        # .pixi/envs/${dist} and installs bundled externals (mongodb, ctffind, ...).
+        # Called directly rather than via `cryosparcm deps`/`cryosparcw`, which
+        # refuse to run without CRYOSPARC_{LICENSE_ID,BASE_PORT,DB_PATH} set.
+        cd /opt/cryosparc_${dist}
+        bash install/install_deps.sh --${dist}
 
-        # emulate finish_deps() in cryosparc[mw]
-        . ${CRYOSPARC_ROOT_DIR}/deps/anaconda/etc/profile.d/conda.sh
-        conda run -n cryosparc_${dist}_env python -c "import libtiff"
+        # the conda-pack'd env tarball (worker: ~4.5 GB) has been unpacked into
+        # .pixi/envs/${dist} and is only re-read by `cryosparcm update`/`deps`,
+        # which can't run in a read-only SIF; don't ship it twice
+        rm -rf deps_bundle/python
+
+        # pylibtiff generates tiff_h_<ver>.py bindings on first import; do it now
+        # because the SIF is read-only at runtime
+        . .pixi/envs/${dist}/bin/activate
+        python -c "import libtiff"
       )
     done
 
