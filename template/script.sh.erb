@@ -47,6 +47,22 @@ mkdir -p ${cryosparc_user_path}/run
 tmpdir=$(mktemp -d)
 export APPTAINER_BIND="${tmpdir}:/tmp,${cryosparc_user_path}/run:/opt/cryosparc_master/run"
 
+# CryoSPARC v5 removes all CRYOSPARC_* variables from the environment of the jobs it
+# launches (get_launch_env in core/processing.py), so jobs read their settings only from
+# config.sh, as in a regular install; without this, every job fails at once with
+# "CRYOSPARC_BASE_PORT is not set in /opt/cryosparc_master/config.sh" in its job.log.
+# Write the CRYOSPARC_* settings the container sees (those above, and those in the image's
+# %environment, such as CRYOSPARC_FORCE_USER) to a config.sh for the master and the worker.
+readonly cryosparc_config=$(dirname "$0")/cryosparc_config.sh
+(
+  umask 077 # it contains the license ID
+  apptainer exec "${apptainer_image}" bash -c \
+    'for var in ${!CRYOSPARC_@}; do printf "export %s=%q\n" "${var}" "${!var}"; done' \
+    > "${cryosparc_config}"
+)
+APPTAINER_BIND+=",${cryosparc_config}:/opt/cryosparc_master/config.sh:ro"
+APPTAINER_BIND+=",${cryosparc_config}:/opt/cryosparc_worker/config.sh:ro"
+
 # What `apptainer exec` runs commands in: the image, or an instance of it (set below).
 apptainer_container=
 cryosparcm() {
