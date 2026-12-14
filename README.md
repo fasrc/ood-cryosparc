@@ -22,6 +22,7 @@ The CryoSPARC master can be accessed from a browser inside an OOD Remote Desktop
 - Uses a Apptainer image built from the CryoSPARC master and worker tarballs
 - Supports a persistent user-selected CryoSPARC database path
 - Backs up and upgrades a database last used by CryoSPARC v4, and reports the backup's location and size on the session page until it's deleted
+- Stops CryoSPARC cleanly about 5 minutes before the session's time limit (Slurm `--signal=B:USR1@300`)
 - Shows connection instructions for OOD Remote Desktop and local SSH tunneling workflows
 - Creates or updates the CryoSPARC user account for the active OOD user
 
@@ -200,12 +201,36 @@ If the first login after a launch returns to the login page but the second one w
 > [!NOTE]
 > \*Operating system of compute nodes.
 
+### Automated end-to-end test
+
+[test/run.sh](test/run.sh) checks the app's session lifecycle with real CryoSPARC, without OOD. From a login node, it builds session directories from the current templates and runs them through OOD's job script ([test/ood_wrapper.sh.in](test/ood_wrapper.sh.in)). It submits them to Slurm one at a time against a new database:
+
+1. **fresh**: new database, stopped with `scancel` (like the **Delete** button)
+2. **walltime**: restart on the same database, stopped by the time-limit signal
+3. **instance**: restart forced into Apptainer instance mode, then **Delete**
+4. **recover**: restart after the previous session's unclean database shutdown, then **Delete**
+
+For each session it checks that the session becomes ready, that the first login works, and that `cryosparcm test install` passes. It also checks that MongoDB shuts down cleanly where it should. Results are printed as [TAP](https://testanything.org/).
+
+```bash
+# license ID from the environment, or -l <an OOD session's script.sh>
+read -rs CRYOSPARC_LICENSE_ID && export CRYOSPARC_LICENSE_ID
+IMAGE=/path/to/cryosparc.sif test/run.sh /shared/storage/ood-cryosparc-test/run1
+```
+
+`IMAGE` defaults to `apptainer_image` in `template/script.sh.erb`. `PARTITION`, `CPUS`, `MEM`, and `GPUS` set the job resources (defaults: `test`, 4, 32G, 0). It takes about 20–30 minutes plus queue time, and waits on files rather than polling Slurm. A license ID can only be used by one running CryoSPARC instance at a time, so don't run it while a CryoSPARC session with the same license is running. It doesn't test the OOD form or session page, GPU worker jobs, or upgrading a v4 database.
+
+### CryoSPARC's validation workflow
+
 To verify a deployment with CryoSPARC's test data:
 
 1. Download the test data set to a filesystem accessible from all compute nodes.
 
    ```bash
-   apptainer exec --env CRYOSPARC_DB_PATH=/ --env CRYOSPARC_BASE_PORT=1 cryosparc.sif cryosparcm downloadtest
+   # cryosparcm writes a log under /opt/cryosparc_master/run, which is read-only in the image
+   apptainer exec --bind "$(mktemp -d):/opt/cryosparc_master/run" \
+     --env CRYOSPARC_DB_PATH=/ --env CRYOSPARC_BASE_PORT=1 \
+     cryosparc.sif cryosparcm downloadtest
    tar -xf empiar_10025_subset.tar
    ```
 
@@ -223,6 +248,9 @@ Many CryoSPARC jobs require at least one GPU.
 - The SIF image path, login host, user email domain, and OOD cluster ID are site-specific and must be changed before deployment.
 - The app currently assumes Slurm for resource allocation.
 - GPU execution depends on site-specific GPU partitions and Apptainer NVIDIA support.
+- The session page's **Delete** button runs `scancel`, which sends SIGTERM to every process in the job at once. Whether CryoSPARC then shuts down cleanly depends on how Apptainer mounts the image, which `template/script.sh.erb` detects at startup (and reports in `output.log`):
+  - **Kernel mount** (setuid Apptainer with `allow setuid-mount squashfs = yes` in `apptainer.conf`, as at FASRC): CryoSPARC runs with plain `apptainer exec`, so its services get the SIGTERM directly and start shutting down cleanly. MongoDB must finish before Slurm's `KillWait` (30 s at FASRC) ends with SIGKILL. With the database on network storage it often doesn't: in testing on FASRC's netscratch, MongoDB's final write took 7–20 s when stopped normally, but didn't finish within `KillWait` in two of three **Delete**s. If it doesn't finish, it recovers from its journal on the next launch.
+  - **squashfuse mount** (unprivileged Apptainer, or setuid Apptainer with the default `allow setuid-mount squashfs = iflimited`): CryoSPARC runs in an Apptainer instance, which the SIGTERM ends immediately, so MongoDB can't shut down. It recovers from its journal on the next launch, which can add a minute or two to startup. A site can make **Delete** graceful by overriding `scancel` in the OOD cluster config (`bin_overrides`) with a wrapper that, for this app's jobs, first runs `scancel --batch --signal=USR1 <job id>` (which `template/before.sh.erb` traps to stop CryoSPARC), then cancels the job if it's still running after a grace period.
 
 ## Contributing
 

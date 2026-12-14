@@ -1,5 +1,13 @@
-# On SIGTERM from Slurm at session end (Delete button or walltime), run clean_up (which
-# sources clean.sh to let script.sh stop CryoSPARC cleanly) instead of exiting at once.
+# Stop CryoSPARC cleanly before the time limit: submit.yml.erb has Slurm send USR1 to this
+# (batch) shell alone ~5 min before the limit, and clean_up sources clean.sh to stop
+# CryoSPARC while its container is still intact. Without this trap, USR1 would kill this
+# shell and end the job abruptly.
+trap 'clean_up 0' USR1
+# The Delete button (scancel) and the time limit itself send SIGTERM to every process in
+# the job at once. If CryoSPARC runs with plain `apptainer exec` (kernel-mounted image; see
+# script.sh.erb), supervisord and mongod get it too and shut down on their own; if it runs
+# in an Apptainer instance, the instance (and mongod) dies immediately, and mongod
+# recovers from its journal on the next launch.
 trap 'clean_up 143' TERM
 
 # Echo a random base port in [min_port, max_port - count + 1] for which ports base through

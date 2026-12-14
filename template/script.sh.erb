@@ -2,7 +2,7 @@
 
 set -o errexit -o nounset -o pipefail -o xtrace
 
-readonly apptainer_image=/n/sw/singularity_images/OOD/cryosparc/cryosparc_v4.7.1.sif # CUSTOMIZE
+readonly apptainer_image=/n/sw/singularity_images/OOD/cryosparc/cryosparc_v5.1.3.sif # CUSTOMIZE
 # CryoSPARC license
 #
 export APPTAINERENV_CRYOSPARC_LICENSE_ID="<%= context.cryosparc_license %>"
@@ -18,9 +18,12 @@ if [ ${SLURM_GPUS:-0} -gt 0 ]
 then
   export APPTAINERENV_CRYOSPARC_USE_GPU=true
   export APPTAINER_NV=true
+  connect_gpu_args=()
 else
   export APPTAINERENV_CRYOSPARC_USE_GPU=false
   export APPTAINER_NV=false
+  # otherwise `cryosparcw connect` fails loading libcuda.so.1 (not bound without --nv)
+  connect_gpu_args=(--no-gpu)
 fi
 export APPTAINERENV_PYTHONNOUSERSITE=1
 export APPTAINERENV_USER=$(id -un)
@@ -44,12 +47,39 @@ mkdir -p ${cryosparc_user_path}/run
 tmpdir=$(mktemp -d)
 export APPTAINER_BIND="${tmpdir}:/tmp,${cryosparc_user_path}/run:/opt/cryosparc_master/run"
 
+# What `apptainer exec` runs commands in: the image, or an instance of it (set below).
+apptainer_container=
 cryosparcm() {
-  apptainer exec instance://cryosparc cryosparcm "$@"
+  apptainer exec "${apptainer_container}" cryosparcm "$@"
 }
 
 cryosparcw() {
-  apptainer exec instance://cryosparc cryosparcw "$@"
+  apptainer exec "${apptainer_container}" cryosparcw "$@"
+}
+
+# CryoSPARC's services (supervisord, mongod, ...) daemonize, so they must outlive the
+# `apptainer exec` that starts them. Whether they can depends on how the image is mounted:
+# - By the kernel (setuid Apptainer with `allow setuid-mount squashfs = yes`): they can,
+#   so each command runs in its own `apptainer exec`. The services are then ordinary
+#   processes in the job, so when Slurm sends SIGTERM to every process in the job (Delete
+#   button), supervisord and mongod shut down cleanly.
+# - By squashfuse (unprivileged Apptainer, and setuid Apptainer's default `allow
+#   setuid-mount squashfs = iflimited`): Apptainer ends the mount when the exec exits, so
+#   the services run in an Apptainer instance. But Slurm's SIGTERM ends the instance at
+#   once, so Delete stops mongod uncleanly (it recovers from its journal on the next launch).
+# Test which applies: can a process started by an exec still read the image after the
+# exec has exited (and Apptainer has cleaned up after it)?
+services_outlive_exec() {
+  local -r probe_dir=$(mktemp -d)
+  apptainer exec --bind "${probe_dir}:/probe" "${apptainer_image}" sh -c \
+    'setsid sh -c "until [ -e /probe/exec_exited ]; do sleep 0.1; done; cat /opt/cryosparc_master/version > /probe/version" </dev/null >/dev/null 2>&1 &' \
+    >/dev/null 2>&1
+  touch "${probe_dir}/exec_exited"
+  sleep 2
+  local result=1
+  [ -s "${probe_dir}/version" ] && result=0
+  rm -r "${probe_dir}"
+  return ${result}
 }
 
 # `cryosparcm start database` returns once supervisord has spawned mongod, but mongod can
@@ -128,24 +158,36 @@ report_v4_backup() {
 EOF
 }
 
-# An instance is used to support sites that use non-setuid mode, to avoid
-# squashfuse_ll terminating prematurely when supervisord daemonizes
-apptainer instance start "${apptainer_image}" cryosparc
+if services_outlive_exec
+then
+  echo "Running CryoSPARC with apptainer exec (the kernel mounts ${apptainer_image})"
+  apptainer_container=${apptainer_image}
+else
+  echo "Running CryoSPARC in an Apptainer instance (${apptainer_image} isn't kernel-mounted);" \
+    "the Delete button will stop CryoSPARC's database uncleanly"
+  apptainer instance start "${apptainer_image}" cryosparc
+  apptainer_container=instance://cryosparc
+fi
 
-# Stop CryoSPARC cleanly whenever this script exits, including on the SIGTERM relayed by
-# clean.sh at session end; otherwise Slurm SIGKILLs mongod along with the job, and the
-# next session's mongod must run crash recovery before it accepts connections.
+# Stop CryoSPARC cleanly whenever this script exits, including when clean.sh relays the
+# USR1 that Slurm sends ~5 min before the time limit (see before.sh.erb); otherwise Slurm
+# kills mongod along with the job, and the next session's mongod must run crash recovery
+# before it accepts connections.
 stop_cryosparc() {
   trap - EXIT
   trap ':' INT TERM # don't let a second signal interrupt the shutdown
   set +o errexit
   cryosparcm stop
-  apptainer instance stop cryosparc
+  if [ "${apptainer_container}" = instance://cryosparc ]
+  then
+    apptainer instance stop cryosparc
+  fi
 }
 trap stop_cryosparc EXIT
 trap 'exit 143' INT TERM
 
-if [ ! -e "${APPTAINERENV_CRYOSPARC_DB_PATH}" ]
+# new if missing or empty (e.g., left by a launch that failed before creating the database)
+if [ -z "$(ls -A "${APPTAINERENV_CRYOSPARC_DB_PATH}" 2>/dev/null)" ]
 then
   new_db=true
 else
@@ -155,6 +197,8 @@ fi
 if ${new_db}
 then
   report_v4_backup # e.g., the old database was removed but its backup kept
+  # like CryoSPARC's installer; `cryosparcm start` checks its free space before creating it
+  mkdir -p "${APPTAINERENV_CRYOSPARC_DB_PATH}"
   cryosparcm start
   # initial setup for new database
   # Add a user account for the webapp (admin user by default)
@@ -180,7 +224,7 @@ else
   # v5-only, and before `restart`: `cryosparcm start` also sets it, but only after the
   # shutdown in `restart` would already have downgraded the data files. A no-op once at
   # this FCV.
-  mongo_fcv=$(apptainer exec instance://cryosparc sh -c 'echo "${CRYOSPARC_MONGO_FCV:-}"')
+  mongo_fcv=$(apptainer exec "${apptainer_container}" sh -c 'echo "${CRYOSPARC_MONGO_FCV:-}"')
   if [ -z "${mongo_fcv}" ]
   then
     echo "CRYOSPARC_MONGO_FCV is not set in ${apptainer_image}; rebuild it from Apptainer.def" >&2
@@ -219,7 +263,11 @@ warm_up_app_sessions || echo "Warning: app_sessions warm-up failed; the first Cr
 # lane not existing yet (new database), since remove_lane raises NotFound in that case.
 cryosparcm cli '[api.resources.remove_lane(l.name) for l in api.resources.find_lanes() if l.name == "default"]'
 # Restrict CPU & memory to Slurm-allocated amount (v5 accepts these on initial connect)
-cryosparcw connect --ssdpath=/tmp --master $(uname -n) --worker $(uname -n) --port ${APPTAINERENV_CRYOSPARC_BASE_PORT} --cpus ${SLURM_CPUS_PER_TASK} --rams $((SLURM_MEM_PER_NODE/8000))
+cryosparcw connect --ssdpath=/tmp --master $(uname -n) --worker $(uname -n) --port ${APPTAINERENV_CRYOSPARC_BASE_PORT} --cpus ${SLURM_CPUS_PER_TASK} --rams $((SLURM_MEM_PER_NODE/8000)) "${connect_gpu_args[@]}"
+
+# Tell after.sh that CryoSPARC is ready to use: the web app opens its port during
+# `cryosparcm start`/`restart`, before the user account and worker are set up above.
+touch "$(dirname "$0")/cryosparc_started"
 
 
 # https://guide.cryosparc.com/setup-configuration-and-management/software-system-guides/guide-installation-testing-with-cryosparcm-test
