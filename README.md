@@ -8,11 +8,11 @@ The CryoSPARC master can be accessed from a browser inside an OOD Remote Desktop
 
 - Upstream project: [CryoSPARC](https://cryosparc.com/)
 
+<!-- TODO: Add a Screenshots section after deployment, with images in docs/ or screenshots/:
 ## Screenshots
 
-<!-- TODO: Add screenshots after deployment. Place images in docs/ or screenshots/. -->
-
 ![CryoSPARC running in a browser](docs/screenshot.png)
+-->
 
 ## Features
 
@@ -80,12 +80,12 @@ Edit [form.yml.erb](form.yml.erb) and update these values for your cluster.
 |-----------|-------------|---------------|-----------|
 | `cluster` | Target OOD cluster ID | `"odyssey3"` | Your OOD cluster configuration name |
 | `cryosparc_license` | User-provided CryoSPARC license ID | None | Keep user-entered, or adapt for site-managed licensing |
-| `database_folder` | Directory for CryoSPARC database and run directories | User-entered | A shared filesystem path writable by users |
+| `database_folder` | Directory for CryoSPARC database and run directories (an absolute path, or one starting with `~/`) | User-entered | A shared filesystem path writable by users |
 | `cryosparc_user_password` | Password for the user's CryoSPARC session | User-entered | Keep user-entered, or adapt for local auth policy |
 | `bc_queue` | Slurm partition | `"test"` | Your default Slurm partition |
 | `custom_memory_per_node` | Memory per node in GB | `32` | Your preferred default, min, and max memory |
 | `custom_num_cores` | CPU cores per task | `4` | Your preferred default, min, and max cores |
-| `custom_num_gpus` | GPUs requested with `--gpus` | `1` | Your preferred default and max GPUs |
+| `custom_num_gpus` | GPUs requested with `--gpus` (0 for CPU-only) | `1`, min `0` | Your preferred default, min, and max GPUs |
 | `custom_time` | Slurm wall time | `"04:00:00"` | Your preferred default wall time |
 | `custom_reservation` | Optional Slurm reservation | User-entered | Keep or remove based on local policy |
 | `bc_account` | Optional Slurm account | User-entered | Keep or remove based on local policy |
@@ -217,7 +217,7 @@ If the first login after a launch returns to the login page but the second one w
 3. **instance**: restart forced into Apptainer instance mode, then **Delete**
 4. **recover**: restart after the previous session's unclean database shutdown, then **Delete**
 
-For each session it checks that the session becomes ready, that the first login works, and that `cryosparcm test install` passes. It also checks that MongoDB shuts down cleanly where it should. Results are printed as [TAP](https://testanything.org/).
+For each session it checks that the session becomes ready, that the first login works, and that `cryosparcm test install` passes. It also checks that MongoDB shuts down cleanly at the time limit, and that **Delete** gives it until Slurm's `KillWait` to shut down (outside instance mode). Results are printed as [TAP](https://testanything.org/).
 
 ```bash
 # license ID from the environment, or -l <an OOD session's script.sh>
@@ -256,7 +256,7 @@ Many CryoSPARC jobs require at least one GPU.
 - The app currently assumes Slurm for resource allocation.
 - GPU execution depends on site-specific GPU partitions and Apptainer NVIDIA support.
 - The session page's **Delete** button runs `scancel`, which sends SIGTERM to every process in the job at once. Whether CryoSPARC then shuts down cleanly depends on how Apptainer mounts the image, which `template/script.sh.erb` detects at startup (and reports in `output.log`):
-  - **Kernel mount** (setuid Apptainer with `allow setuid-mount squashfs = yes` in `apptainer.conf`, as at FASRC): CryoSPARC runs with plain `apptainer exec`, so its services get the SIGTERM directly and start shutting down cleanly. MongoDB must finish before Slurm's `KillWait` (30 s at FASRC) ends with SIGKILL. With the database on network storage it often doesn't: in testing on FASRC's netscratch, MongoDB's final write took 7–20 s when stopped normally, but didn't finish within `KillWait` in two of three **Delete**s. If it doesn't finish, it recovers from its journal on the next launch.
+  - **Kernel mount** (setuid Apptainer with `allow setuid-mount squashfs = yes` in `apptainer.conf`, as at FASRC): CryoSPARC runs with plain `apptainer exec`, so its services get the SIGTERM directly and start shutting down cleanly. Slurm kills whatever is left of a job as soon as its job script exits, so `template/script.sh.erb` waits for them to stop before exiting. MongoDB must still finish before Slurm's `KillWait` (30 s at FASRC) ends with SIGKILL. In testing on FASRC's netscratch, MongoDB's shutdown took anywhere from under a second to about 30 s. If it doesn't finish, it recovers from its journal on the next launch.
   - **squashfuse mount** (unprivileged Apptainer, or setuid Apptainer with the default `allow setuid-mount squashfs = iflimited`): CryoSPARC runs in an Apptainer instance, which the SIGTERM ends immediately, so MongoDB can't shut down. It recovers from its journal on the next launch, which can add a minute or two to startup. A site can make **Delete** graceful by overriding `scancel` in the OOD cluster config (`bin_overrides`) with a wrapper that, for this app's jobs, first runs `scancel --batch --signal=USR1 <job id>` (which `template/before.sh.erb` traps to stop CryoSPARC), then cancels the job if it's still running after a grace period.
 
 ## Contributing

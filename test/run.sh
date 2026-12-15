@@ -267,6 +267,25 @@ last_mongod_stopped_cleanly() {
 last_mongod_got_sigterm() {
   awk '/MongoDB starting/ { got = 0 } /got signal 15/ { got = 1 } END { exit !got }' "${database_log}"
 }
+# Seconds from a session's Delete (scancel) until supervisord's last log line: while it
+# waits for CryoSPARC's services to stop, it logs "waiting for ... to die" every 3 s, so if
+# Slurm killed it, about when.
+supervisord_lasted_s() { # session
+  local -r cancelled=$(grep -o -m 1 'CANCELLED AT [0-9T:-]*' "$1/output.log" | cut -d ' ' -f 3)
+  local -r last=$(grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9:]{8}' "${database_folder}/run/supervisord.log" |
+    tail -n 1 | cut -c 1-19)
+  [ -n "${cancelled}" ] && [ -n "${last}" ] || return 1
+  echo $(( $(date -d "${last}" +%s) - $(date -d "${cancelled}" +%s) ))
+}
+# mongod stopped cleanly, or Slurm's KillWait (30 s at FASRC) ran out first; not killed
+# early because the job script exited without waiting for it.
+mongod_shutdown_not_cut_short() { # session
+  last_mongod_stopped_cleanly && return 0
+  local lasted
+  lasted=$(supervisord_lasted_s "$1") || return 1
+  note "$(basename "$1"): supervisord was killed ~${lasted} s after Delete"
+  (( lasted >= 25 ))
+}
 
 # Start a session and check it once it's up.
 start_session() { # name time_limit [option...] (see render_session)
@@ -301,17 +320,21 @@ delete_session() { # name
   sleep 45
   local -r mode=$(container_mode "${session}")
   # In instance mode, Slurm's SIGTERM ends the instance (and mongod) at once; otherwise
-  # mongod gets it and starts a clean shutdown, which must finish within Slurm's KillWait
-  # (README, Known Limitations).
+  # mongod gets it and starts a clean shutdown, which script.sh waits for (Slurm kills what's
+  # left of the job once the job script exits), but which must still finish within Slurm's
+  # KillWait (README, Known Limitations); on slow storage it may not, so that's only a note.
   if [ "${mode}" != instance ]
   then
     check "${name}: Delete sends mongod SIGTERM (${mode} mode)" last_mongod_got_sigterm
+    check "${name}: Delete gives mongod until Slurm's KillWait to shut down" \
+      mongod_shutdown_not_cut_short "${session}"
   fi
+  local -r waited=$(grep -o 'Waited [0-9]* s for supervisord' "${session}/output.log" | tail -n 1)
   if last_mongod_stopped_cleanly
   then
-    note "${name}: mongod finished shutting down before Slurm's KillWait"
+    note "${name}: mongod shut down cleanly (${waited:-no wait logged})"
   else
-    note "${name}: mongod didn't finish shutting down before Slurm's KillWait (${mode} mode)"
+    note "${name}: mongod didn't shut down cleanly (${mode} mode; ${waited:-no wait logged})"
   fi
 }
 

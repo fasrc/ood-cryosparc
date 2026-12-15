@@ -37,6 +37,23 @@ export APPTAINER_CLEANENV=true
 IFS= read -r cryosparc_user_path <<'END_OF_FORM_FIELD'
 <%= context.database_folder %>
 END_OF_FORM_FIELD
+# The form field isn't expanded by a shell, so expand a leading ~ (the home directory) here,
+# and drop any trailing / (so that ~/ is the home directory, handled below).
+if [[ ${cryosparc_user_path} == '~' || ${cryosparc_user_path} == '~/'* ]]
+then
+  cryosparc_user_path=${HOME}${cryosparc_user_path#'~'}
+fi
+while [[ ${cryosparc_user_path} == ?*/ ]]
+do
+  cryosparc_user_path=${cryosparc_user_path%/}
+done
+# A relative path would be relative to this session's directory.
+if [[ ${cryosparc_user_path} != /* ]]
+then
+  echo "error: the database folder must be an absolute path (or start with ~/):" \
+    "'${cryosparc_user_path}'" >&2
+  exit 1
+fi
 
 # problems creating db at $HOME/cryosparc_db; must be a subdirectory
 if [ "${cryosparc_user_path}" = "${HOME}" ]
@@ -303,11 +320,45 @@ fi
 # USR1 that Slurm sends ~5 min before the time limit (see before.sh.erb); otherwise Slurm
 # kills mongod along with the job, and the next session's mongod must run crash recovery
 # before it accepts connections.
+#
+# On Delete, Slurm's SIGTERM also reaches supervisord, which starts stopping CryoSPARC's
+# services itself, so `cryosparcm stop` fails at once (SHUTDOWN_STATE) without waiting for
+# them. But Slurm kills whatever is left of the job as soon as this script exits, which
+# cut mongod's clean shutdown short 1-3 s into it in testing. So also wait for supervisord
+# to exit, which it does once mongod has stopped (or after giving it 120 s, stopwaitsecs in
+# its config); on Delete, Slurm's KillWait still ends the wait.
+# Whether a process is this user's CryoSPARC supervisord, run with `-c <its config>` (the
+# PID file may be stale, and its PID reused); grep -z matches each argument separately.
+is_cryosparc_supervisord() { # pid
+  [ -O "/proc/$1" ] &&
+    grep -q -z -x -F /opt/cryosparc_master/config/supervisord.conf "/proc/$1/cmdline" 2>/dev/null
+}
+
+wait_for_supervisord() {
+  local -r pid_file=${cryosparc_user_path}/run/supervisord.pid
+  local pid
+  pid=$(cat "${pid_file}" 2>/dev/null) || return 0
+  [[ ${pid} =~ ^[0-9]+$ ]] || return 0
+  local -r start_s=${SECONDS}
+  while is_cryosparc_supervisord "${pid}"
+  do
+    if (( SECONDS - start_s >= 150 ))
+    then
+      echo "supervisord is still running after $((SECONDS - start_s)) s; not waiting for it" \
+        "any longer" >&2
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "Waited $((SECONDS - start_s)) s for supervisord to stop CryoSPARC's services"
+}
+
 stop_cryosparc() {
   trap - EXIT
   trap ':' INT TERM # don't let a second signal interrupt the shutdown
   set +o errexit
   cryosparcm stop
+  wait_for_supervisord
   if [[ ${apptainer_container} == instance://* ]]
   then
     apptainer instance stop "${apptainer_container#instance://}"
