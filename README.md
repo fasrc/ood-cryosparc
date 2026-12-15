@@ -33,7 +33,7 @@ The CryoSPARC master can be accessed from a browser inside an OOD Remote Desktop
 - [Apptainer](https://apptainer.org/)
 - Slurm environment variables available to the job
 - CryoSPARC master and worker installed in the container image
-- A writable shared filesystem path for each user's CryoSPARC database and run directories
+- A writable shared filesystem path for each user's CryoSPARC database and run directories, on a filesystem that supports file locking across nodes (MongoDB needs it, and the app uses it to keep two sessions from using one database folder at once)
 - Apptainer configured to bind the filesystems that hold users' database folders and CryoSPARC project and data directories into containers (`bind path` in `apptainer.conf`). The app binds only its own run directory and `/tmp`.
 - GPU-enabled nodes and compatible NVIDIA runtime support if users request GPUs
 - Operating system: [TODO: document tested compute-node operating systems]
@@ -160,6 +160,7 @@ To verify the app launches:
 2. Verify that `apptainer_image` in [template/script.sh.erb](template/script.sh.erb) points to a readable SIF image.
 3. Confirm the selected database folder is writable and is available from the compute node.
 4. Confirm the selected port range in [template/before.sh.erb](template/before.sh.erb) is allowed in your environment.
+5. If `output.log` says the database folder is in use by another CryoSPARC session, stop that session first: only one session at a time can use a database folder.
 
 ### Upgrading a CryoSPARC v4 database
 
@@ -168,7 +169,7 @@ CryoSPARC v5 won't start on a database last used by CryoSPARC v4 until `cryospar
 1. Backs up the database with `cryosparcm database backup` to `cryosparc_v4_backup/` in the selected database folder.
 2. Runs `cryosparcm upgrade --yes`. This launch takes longer than usual: CryoSPARC says the upgrade typically takes less than an hour, but can take hours for a very large database or on a slow filesystem. Request enough time for it. If the session's time limit interrupts the upgrade, the database is left partly upgraded.
 
-The session page and `output.log` show the backup's path and size on every launch until the backup is deleted. It's only needed to go back to CryoSPARC v4. `output.log` also names the backup file to restore. The database records which backup was made before its first upgrade attempt. If that record is missing or can't be read (e.g., the database was removed), `output.log` lists the folder's backups without naming one.
+The session page and `output.log` show the backup's path and size on every launch until the backup is deleted. It's only needed to go back to CryoSPARC v4. `output.log` also names the backup file to restore. The database records which backup was made before its first upgrade attempt. If that record is missing or can't be read (e.g., the upgraded database was removed and a new one created), `output.log` lists the folder's backups without naming one, and both it and the session page say to keep the backup folder: it may then hold the only copy of a v4 database's data. They say the same if the folder also has backups the database has no record of.
 
 If the upgrade fails (e.g., the database fails CryoSPARC's validation), the session ends, the backup is kept, and `output.log` shows CryoSPARC's errors. The upgrade changes the database before validating it, so the database may then be partly upgraded. The next launch retries the upgrade without backing up again, so the folder keeps only backups of the database as v4 left it. If the recorded backup is missing or empty, the launch stops before retrying. Put the backup back, or, to retry once without it, create an empty `retry_upgrade_without_backup` file in the backup folder. The launch deletes that file when it retries. Restoring a backup requires a new, empty database folder, so after a restore the next launch backs up again.
 

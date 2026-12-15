@@ -1,27 +1,63 @@
-<script src="https://cdn.jsdelivr.net/npm/clipboard@2.0.11/dist/clipboard.min.js"></script>
-
+<% cryosparc_url = ERB::Util.html_escape("http://#{host}:#{port}") %>
+<% ssh_command = ERB::Util.html_escape("ssh -NL #{port}:#{host}:#{port} #{ENV['USER']}@login.rc.fas.harvard.edu") %>
 <script type="text/javascript">
 (function () {
-    // this uses event delegation so it captures events even if dom element is recreated
-    var clipboardjs = new ClipboardJS('.copy-btn');
-    clipboardjs.on('success', function(e) {
-        $(e.trigger).tooltip({title: 'Copied SSH command to clipboard!', trigger: 'manual', placement: 'bottom'}).tooltip('show');
-        setTimeout(() => $(e.trigger).tooltip('hide'), 2000);
-        e.clearSelection();
-    });
-    clipboardjs.on('error', function(e) {
-        e.clearSelection();
-    });
+  // Copy buttons with the browser's Clipboard API (no external library). Each button
+  // carries the text it copies, so it works however many session cards are on the page;
+  // and the click listener is added only once, however many cards (or refreshes of them)
+  // run this script. (Kept free of blank lines, at which Markdown may end an HTML block.)
+  if (window.oodCryosparcCopyButtons) { return; }
+  window.oodCryosparcCopyButtons = true;
+  // for browsers without the Clipboard API (e.g., when the page isn't served over HTTPS)
+  function copyBySelecting(text) {
+    var area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', '');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    var copied = false;
+    try { copied = document.execCommand('copy'); } catch (e) { copied = false; }
+    document.body.removeChild(area);
+    return copied ? Promise.resolve() : Promise.reject(new Error('copy failed'));
+  }
+  function showResult(button, message) {
+    var label = button.querySelector('.cryosparc-copy-label');
+    if (!label) { return; }
+    if (!label.hasAttribute('data-label')) { label.setAttribute('data-label', label.textContent); }
+    label.textContent = message;
+    clearTimeout(button.cryosparcCopyTimer);
+    button.cryosparcCopyTimer = setTimeout(function () {
+      label.textContent = label.getAttribute('data-label');
+    }, 2000);
+  }
+  document.addEventListener('click', function (event) {
+    var button = event.target.closest && event.target.closest('.cryosparc-copy-btn');
+    if (!button) { return; }
+    var text = button.getAttribute('data-copy-text');
+    var copy = navigator.clipboard && window.isSecureContext ?
+      navigator.clipboard.writeText(text).catch(function () { return copyBySelecting(text); }) :
+      copyBySelecting(text);
+    copy.then(
+      function () { showResult(button, 'Copied!'); },
+      function () { showResult(button, 'Copy failed: select the text above and copy it'); });
+  });
 })();
 </script>
 
 <% if defined?(backup_dir) && !backup_dir.to_s.empty? %>
 <div class="alert alert-warning" role="alert">
   <strong>CryoSPARC v4 database backup:</strong>
-  before upgrading your database to CryoSPARC v5, this app saved a backup to
+  before upgrading a CryoSPARC v4 database to v5, this app saved a backup of it to
   <code><%= ERB::Util.html_escape(backup_dir) %></code>, which uses <strong><%= ERB::Util.html_escape(backup_size) %></strong>.
+  <% if defined?(backup_deletable) && backup_deletable.to_s == "true" %>
   It's only needed to go back to CryoSPARC v4.
   Once you're satisfied with v5, delete that folder to free the space.
+  <% else %>
+  This database doesn't record every backup in that folder as its own, so the folder may hold the only copy of a CryoSPARC v4 database whose data isn't in this one.
+  Keep it unless you're sure you don't need it (see the session's <code>output.log</code>).
+  <% end %>
 </div>
 <% end %>
 
@@ -30,16 +66,16 @@ Connection options:
 #### OOD Remote Desktop app
 1. Launch a Remote Desktop ("Interactive Apps" menu)
 2. From the Remote Desktop session, open a web browser to
-<input id="txt_cryosparc_url" value="http://<%= host %>:<%= port %>" class="form-control" type="text" readonly="readonly">
+<input value="<%= cryosparc_url %>" class="form-control" type="text" readonly="readonly">
 <br>
-<button id="copy-cryosparc-url" class="btn btn-primary btn-sm float-right copy-btn" data-clipboard-action="copy" data-clipboard-target="#txt_cryosparc_url" data-original-title="Copy URL to Clipboard" title="Copy URL to Clipboard"><span class="fa fa-clipboard"></span> Copy URL to Clipboard</button>
+<button type="button" class="btn btn-primary btn-sm float-right cryosparc-copy-btn" data-copy-text="<%= cryosparc_url %>" title="Copy URL to Clipboard"><span class="fa fa-clipboard" aria-hidden="true"></span> <span class="cryosparc-copy-label">Copy URL to Clipboard</span></button>
 <br>
 
 #### Client web browser + SSH tunneling
 1. Use your local SSH client to establish an SSH tunnel to the GPU node running CryoSPARC with the following command (executed from Windows PowerShell/Command Prompt or MacOS/Linux terminal):  
-<input id="txt_ssh_command" value="ssh -NL <%= port %>:<%= host %>:<%= port %> <%= ENV['USER'] %>@login.rc.fas.harvard.edu" class="form-control" type="text" readonly="readonly">
+<input value="<%= ssh_command %>" class="form-control" type="text" readonly="readonly">
 <br>
-<button id="copy-ssh-command" class="btn btn-primary btn-sm float-right copy-btn" data-clipboard-action="copy" data-clipboard-target="#txt_ssh_command" data-original-title="Copy SSH Command to Clipboard" title="Copy SSH Command to Clipboard"><span class="fa fa-clipboard"></span> Copy SSH Command to Clipboard</button>
+<button type="button" class="btn btn-primary btn-sm float-right cryosparc-copy-btn" data-copy-text="<%= ssh_command %>" title="Copy SSH Command to Clipboard"><span class="fa fa-clipboard" aria-hidden="true"></span> <span class="cryosparc-copy-label">Copy SSH Command to Clipboard</span></button>
 <br>
 <br>
 Upon successful connection, the `ssh` command will appear to hang.

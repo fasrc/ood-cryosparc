@@ -15,7 +15,7 @@ create_yml () {
   echo "Generating connection YAML file..."
   (
     umask 077
-    echo -e "backup_dir: $backup_dir\nbackup_size: $backup_size\nhost: $host\nport: $port\npassword: $password" > "@SESSION_DIR@/connection.yml"
+    echo -e "backup_dir: $backup_dir\nbackup_size: $backup_size\nbackup_deletable: $backup_deletable\nhost: $host\nport: $port\npassword: $password" > "@SESSION_DIR@/connection.yml"
   )
 }
 

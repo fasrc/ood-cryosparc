@@ -69,6 +69,9 @@ email_domain=$(sed -n 's/^readonly email="${APPTAINERENV_USER}\(@[^"]*\)".*/\1/p
 readonly email=$(id -un)${email_domain}
 readonly database_folder=${root}/db
 readonly database_log=${database_folder}/run/database.log
+# How long Slurm waits between SIGTERM (e.g., Delete) and SIGKILL
+kill_wait_s=$(scontrol show config | sed -n 's/^KillWait *= *\([0-9][0-9]*\) sec.*/\1/p' || true)
+readonly kill_wait_s=${kill_wait_s:-30}
 
 ### TAP output
 checks=0
@@ -104,14 +107,17 @@ render_session() { # name [option...]
       *) echo "error: unknown session option ${option}" >&2; exit 2 ;;
     esac
   done
-  mkdir "${session}"
-  sed "s#@SESSION_DIR@#${session}#g" "${repo}/test/ood_wrapper.sh.in" > "${session}/job_script.sh"
-  cp "${repo}/template/before.sh.erb" "${session}/before.sh"
-  cp "${repo}/template/after.sh" "${repo}/template/clean.sh" "${session}/"
+  # Any failure here stops the run (exit 2), like the errors below: start_session is called
+  # in if conditions, where errexit doesn't apply.
+  mkdir "${session}" || exit 2
+  sed "s#@SESSION_DIR@#${session}#g" "${repo}/test/ood_wrapper.sh.in" > "${session}/job_script.sh" ||
+    exit 2
+  cp "${repo}/template/before.sh.erb" "${session}/before.sh" || exit 2
+  cp "${repo}/template/after.sh" "${repo}/template/clean.sh" "${session}/" || exit 2
   # mark when clean_up has stopped script.sh (or found it already gone)
-  echo 'touch "${BASH_SOURCE[0]%/*}/clean_done"' >> "${session}/clean.sh"
+  echo 'touch "${BASH_SOURCE[0]%/*}/clean_done"' >> "${session}/clean.sh" || exit 2
   DATABASE_FOLDER=${database_folder} USERNS=${userns} LAUNCH=${launch} python3 - \
-    "${repo}/template/script.sh.erb" "${session}/script.sh" <<'EOF'
+    "${repo}/template/script.sh.erb" "${session}/script.sh" <<'EOF' || exit 2
 import os, re, sys
 text = open(sys.argv[1]).read()
 for key, value in {
@@ -143,7 +149,7 @@ APPTAINERENV_TERM=dumb cryosparcm test workers "${test_project}" --test launch
 assert "<%" not in text, "script.sh.erb has ERB tags this test doesn't render"
 open(sys.argv[2], "w").write(text)
 EOF
-  chmod 700 "${session}/script.sh"
+  chmod 700 "${session}/script.sh" || exit 2
   if grep -q '<%' "${session}/before.sh"
   then
     echo "error: before.sh.erb has ERB tags this test doesn't render" >&2
@@ -152,7 +158,7 @@ EOF
   local file
   for file in job_script.sh before.sh after.sh clean.sh script.sh
   do
-    bash -n "${session}/${file}"
+    bash -n "${session}/${file}" || exit 2
   done
 }
 
@@ -162,9 +168,17 @@ submit() { # name time_limit
   local -r session=${root}/$1
   local gpus=()
   (( GPUS > 0 )) && gpus=(--gpus="${GPUS}")
-  sbatch -D "${session}" -J "ood-cryosparc-test-$1" -o "${session}/output.log" \
+  local out
+  out=$(sbatch -D "${session}" -J "ood-cryosparc-test-$1" -o "${session}/output.log" \
     -p "${PARTITION}" --export NONE --mem="${MEM}" --time="$2" --cpus-per-task="${CPUS}" \
-    "${gpus[@]}" --signal=B:USR1@300 --parsable < "${session}/job_script.sh" > "${session}/jobid"
+    "${gpus[@]}" --signal=B:USR1@300 --parsable < "${session}/job_script.sh") || return 1
+  # --parsable prints <job id>[;<cluster>]; if the job ID can't be saved, don't leave the job
+  # running untracked
+  if ! echo "${out%%;*}" > "${session}/jobid"
+  then
+    scancel "${out%%;*}"
+    return 1
+  fi
   note "$1: job $(cat "${session}/jobid"), $2 limit"
 }
 
@@ -277,21 +291,26 @@ supervisord_lasted_s() { # session
   [ -n "${cancelled}" ] && [ -n "${last}" ] || return 1
   echo $(( $(date -d "${last}" +%s) - $(date -d "${cancelled}" +%s) ))
 }
-# mongod stopped cleanly, or Slurm's KillWait (30 s at FASRC) ran out first; not killed
-# early because the job script exited without waiting for it.
+# mongod stopped cleanly, or Slurm's KillWait ran out first (allowing for supervisord's
+# 3 s between log lines); not killed early because the job script exited without waiting
+# for it.
 mongod_shutdown_not_cut_short() { # session
   last_mongod_stopped_cleanly && return 0
   local lasted
   lasted=$(supervisord_lasted_s "$1") || return 1
   note "$(basename "$1"): supervisord was killed ~${lasted} s after Delete"
-  (( lasted >= 25 ))
+  (( lasted >= kill_wait_s - 5 ))
 }
 
 # Start a session and check it once it's up.
 start_session() { # name time_limit [option...] (see render_session)
   local -r name=$1 session=${root}/$1
   render_session "${name}" "${@:3}"
-  submit "${name}" "$2"
+  if ! submit "${name}" "$2"
+  then
+    not_ok "${name}: sbatch accepts the session"
+    return 1
+  fi
   if ! wait_until 3600 ready_or_stopped "${session}" || ! session_ready "${session}"
   then
     not_ok "${name}: session becomes ready"
@@ -317,7 +336,7 @@ delete_session() { # name
   local -r name=$1 session=${root}/$1
   scancel "$(cat "${session}/jobid")"
   wait_until 300 cancelled "${session}" || true
-  sleep 45
+  sleep $((kill_wait_s + 15)) # Slurm's KillWait, and then some
   local -r mode=$(container_mode "${session}")
   # In instance mode, Slurm's SIGTERM ends the instance (and mongod) at once; otherwise
   # mongod gets it and starts a clean shutdown, which script.sh waits for (Slurm kills what's
@@ -346,7 +365,7 @@ abandon_session() { # name
   if [ -e "${session}/output.log" ] && ! script_stopped "${session}"
   then
     wait_until 300 cancelled "${session}" || true
-    sleep 45
+    sleep $((kill_wait_s + 15))
   fi
 }
 
@@ -361,7 +380,8 @@ trap 'exit 143' TERM
 
 ### Run
 echo "TAP version 13"
-note "database folder: ${database_folder}; partition ${PARTITION}, ${CPUS} CPUs, ${MEM}, ${GPUS} GPUs"
+note "database folder: ${database_folder}; partition ${PARTITION}, ${CPUS} CPUs, ${MEM}, ${GPUS} GPUs;" \
+  "Slurm KillWait ${kill_wait_s} s"
 
 if start_session fresh 00:30:00 launch
 then

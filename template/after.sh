@@ -23,10 +23,11 @@ echo "TIMING - Wait ended at: $(date)"
 ## submit.yml.erb); script.sh writes this file before the server opens its port.
 backup_dir=
 backup_size=
+backup_deletable=
 backup_info="${BASH_SOURCE[0]%/*}/cryosparc_backup.tsv"
 if [[ -r "${backup_info}" ]]
 then
-  IFS=$'\t' read -r backup_dir backup_size < "${backup_info}"
+  IFS=$'\t' read -r backup_dir backup_size backup_deletable < "${backup_info}"
   # OOD's create_yml writes conn_params into connection.yml with `echo -e` and no quoting,
   # so double any \ (or echo -e would interpret e.g. \t, or end its output at \c), and make
   # the path a YAML single-quoted string with any ' doubled (otherwise e.g. a " #" in it

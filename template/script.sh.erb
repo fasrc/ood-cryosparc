@@ -70,7 +70,29 @@ readonly cryosparc_user_password
 
 mkdir -p "${cryosparc_user_path}/run"
 
+# Only one session at a time may use a database folder. A second one would fail anyway (its
+# mongod can't lock the database files), but only after its supervisord had replaced the
+# first session's files in run/, such as the PID file wait_for_supervisord reads. So hold
+# a lock on the folder until this script exits. On NFS mounted without local_lock (as
+# here), the server holds it, so it works across nodes.
+readonly session_lock=${cryosparc_user_path}/run/ood_session.lock
+exec 9>>"${session_lock}"
+flock --nonblock 9 && lock_status=0 || lock_status=$?
+case ${lock_status} in
+  0) # who holds it, for a session that finds it locked (written by a child process,
+     # since closing a file can release the closing process's locks on some filesystems)
+     (echo "job ${SLURM_JOB_ID:-?} on $(uname -n)" >| "${session_lock}") ;;
+  1) echo "error: ${cryosparc_user_path} is in use by another CryoSPARC session" \
+       "($(cat "${session_lock}" 2>/dev/null)); stop that session first" >&2
+     exit 1 ;;
+  # without file locking on this filesystem, mongod couldn't lock its database files either
+  *) echo "error: can't lock ${session_lock} (flock exit status ${lock_status}); the" \
+       "database folder must be on a filesystem that supports file locking" >&2
+     exit 1 ;;
+esac
+
 tmpdir=$(mktemp -d)
+trap 'rm -rf -- "${tmpdir:?}"' EXIT # until stop_cryosparc (below) takes over
 export APPTAINER_BIND="${tmpdir}:/tmp,${cryosparc_user_path}/run:/opt/cryosparc_master/run"
 
 # CryoSPARC v5 removes all CRYOSPARC_* variables from the environment of the jobs it
@@ -256,7 +278,7 @@ END
   if ! cryosparcm upgrade --yes <<< $'n\nn'
   then
     echo "CryoSPARC database upgrade failed" >&2
-    report_v4_backup "${archive}"
+    report_v4_backup "${archive}" upgrade_failed
     return 1
   fi
 }
@@ -265,9 +287,11 @@ END
 # launch: in this log, and on the OOD session card via a file in the session directory
 # that after.sh reads into connection.yml (conn_params in submit.yml.erb).
 readonly backup_info_file=$(dirname "$0")/cryosparc_backup.tsv
-report_v4_backup() { # [file name of the backup recorded before the first upgrade attempt]
+# Usage: report_v4_backup [file name of the backup recorded before the first upgrade
+# attempt [upgrade_failed]]
+report_v4_backup() {
   [ -d "${v4_backup_dir}" ] || return 0
-  local -r recorded=${1:-}
+  local -r recorded=${1:-} upgrade_failed=${2:-}
   if [ -n "${recorded}" ] && ! is_v4_backup "${v4_backup_dir}/${recorded}"
   then
     echo "Warning: ${v4_backup_dir}/${recorded}, the backup of your CryoSPARC v4 database" \
@@ -285,21 +309,47 @@ report_v4_backup() { # [file name of the backup recorded before the first upgrad
     return 0
   fi
   local -r size=$(du -sh "${v4_backup_dir}" | cut -f1)
-  printf '%s\t%s\n' "${v4_backup_dir}" "${size}" >| "${backup_info_file}"
+  # Deleting the folder is safe only if its one backup is the one this database records as
+  # made before its own upgrade, which then succeeded. Otherwise (e.g., the upgraded
+  # database was removed and this is a new one, the record couldn't be read, or the folder
+  # also has a backup of another database), it may hold the only copy of a v4 database.
+  local deletable=false
+  [ -n "${recorded}" ] && [ -z "${upgrade_failed}" ] && (( ${#archives[@]} == 1 )) &&
+    deletable=true
+  printf '%s\t%s\t%s\n' "${v4_backup_dir}" "${size}" "${deletable}" >| "${backup_info_file}"
   echo "################################################################################"
-  echo "# Backup of your CryoSPARC v4 database, made before upgrading it to v5:"
+  echo "# Backup of a CryoSPARC v4 database, made before upgrading it to v5:"
   echo "#   ${v4_backup_dir} (${size})"
   if [ -n "${recorded}" ]
   then
     echo "# To go back to CryoSPARC v4, restore the backup made before the upgrade:"
     echo "#   ${recorded}"
-  else # e.g., the database was removed, or the record couldn't be read
-    echo "# The backup to restore to go back to CryoSPARC v4 is one of these, but which one"
-    echo "# can't be verified (the database's record of it is missing or couldn't be read):"
+    if (( ${#archives[@]} > 1 ))
+    then
+      echo "# The folder also has backups this database has no record of:"
+      local archive
+      for archive in "${archives[@]##*/}"
+      do
+        [ "${archive}" = "${recorded}" ] || echo "#   ${archive}"
+      done
+    fi
+  else
+    echo "# This database has no record of it (e.g., the upgraded database was removed, or"
+    echo "# the record couldn't be read), so which backup is which can't be verified:"
     printf '#   %s\n' "${archives[@]##*/}"
   fi
-  echo "# It's only needed to go back to CryoSPARC v4; delete it to free the space:"
-  echo "#   rm -r $(printf '%q' "${v4_backup_dir}")"
+  if [ -n "${upgrade_failed}" ]
+  then
+    echo "# Keep it: the upgrade failed, so the database may be partly upgraded, and the next"
+    echo "# launch needs the backup to retry the upgrade (see the README)."
+  elif ${deletable}
+  then
+    echo "# It's only needed to go back to CryoSPARC v4; delete it to free the space:"
+    echo "#   rm -r $(printf '%q' "${v4_backup_dir}")"
+  else
+    echo "# Keep the folder unless you're sure you don't need it: it may hold the only copy"
+    echo "# of a CryoSPARC v4 database whose data isn't in this one."
+  fi
   echo "################################################################################"
 }
 
@@ -370,8 +420,16 @@ stop_cryosparc() {
 trap stop_cryosparc EXIT
 trap 'exit 143' INT TERM
 
-# new if missing or empty (e.g., left by a launch that failed before creating the database)
-if [ -z "$(ls -A "${APPTAINERENV_CRYOSPARC_DB_PATH}" 2>/dev/null)" ]
+# new if missing or empty (e.g., left by a launch that failed before creating the database);
+# stop if it can't be listed, rather than take an existing database for a new one
+if [ ! -e "${APPTAINERENV_CRYOSPARC_DB_PATH}" ]
+then
+  new_db=true
+elif ! db_entries=$(ls -A -- "${APPTAINERENV_CRYOSPARC_DB_PATH}")
+then
+  echo "error: can't list ${APPTAINERENV_CRYOSPARC_DB_PATH}" >&2
+  exit 1
+elif [ -z "${db_entries}" ]
 then
   new_db=true
 else
@@ -380,7 +438,7 @@ fi
 
 if ${new_db}
 then
-  report_v4_backup # e.g., the old database was removed but its backup kept
+  report_v4_backup # e.g., the upgraded database was removed but its backup kept
   # like CryoSPARC's installer; `cryosparcm start` checks its free space before creating it
   mkdir -p "${APPTAINERENV_CRYOSPARC_DB_PATH}"
   cryosparcm start
