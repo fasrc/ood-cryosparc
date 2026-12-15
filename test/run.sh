@@ -5,7 +5,8 @@
 # test/ood_wrapper.sh.in as OOD's job script), submits them to Slurm one at a time against
 # a new database, and checks each session from outside, as a user would:
 #
-#   1 fresh     new database; stopped with scancel, like the Delete button
+#   1 fresh     new database; runs a job on the worker; stopped with scancel, like the
+#               Delete button
 #   2 walltime  restart on the same database (new ports); stopped by the time-limit signal
 #   3 instance  restart forced into Apptainer instance mode (APPTAINER_USERNS); Delete
 #   4 recover   restart after 3's unclean database shutdown; Delete
@@ -86,17 +87,30 @@ show_log_tail() {
 }
 
 ### Sessions
-# Render a session directory like OOD would; with a second argument, force Apptainer's
-# unprivileged (user namespace) mode, so script.sh falls back to an Apptainer instance.
-render_session() { # name [userns]
+# Render a session directory like OOD would. Options:
+#   userns  force Apptainer's unprivileged (user namespace) mode, so script.sh falls back
+#           to an Apptainer instance
+#   launch  before `cryosparcm test install`, also run CryoSPARC's worker launch test: a
+#           job launched by CryoSPARC's scheduler on this session's worker, in a new project
+render_session() { # name [option...]
   local -r session=${root}/$1
+  shift
+  local userns= launch= option
+  for option
+  do
+    case ${option} in
+      userns) userns=1 ;;
+      launch) launch=1 ;;
+      *) echo "error: unknown session option ${option}" >&2; exit 2 ;;
+    esac
+  done
   mkdir "${session}"
   sed "s#@SESSION_DIR@#${session}#g" "${repo}/test/ood_wrapper.sh.in" > "${session}/job_script.sh"
   cp "${repo}/template/before.sh.erb" "${session}/before.sh"
   cp "${repo}/template/after.sh" "${repo}/template/clean.sh" "${session}/"
   # mark when clean_up has stopped script.sh (or found it already gone)
   echo 'touch "${BASH_SOURCE[0]%/*}/clean_done"' >> "${session}/clean.sh"
-  DATABASE_FOLDER=${database_folder} USERNS=${2:-} python3 - \
+  DATABASE_FOLDER=${database_folder} USERNS=${userns} LAUNCH=${launch} python3 - \
     "${repo}/template/script.sh.erb" "${session}/script.sh" <<'EOF'
 import os, re, sys
 text = open(sys.argv[1]).read()
@@ -115,6 +129,17 @@ if os.environ["USERNS"]:
     text, n = re.subn(r"^(set -o .*)$", r"\1\nexport APPTAINER_USERNS=true", text,
                       count=1, flags=re.M)
     assert n == 1, "set -o line not found in script.sh.erb"
+if os.environ["LAUNCH"]:
+    launch_test = r'''# test/run.sh: run CryoSPARC's worker launch test in a new project in this directory
+test_project_dir=$(dirname "$0")
+test_project_dir=${test_project_dir//\\/\\\\} # as a Python string literal
+test_project_dir=${test_project_dir//\'/\\\'}
+test_project=$(cryosparcm cli "api.projects.create(title='ood-cryosparc test', parent_dir='${test_project_dir}').uid" | grep -o 'P[0-9]\+' | tail -n 1)
+APPTAINERENV_TERM=dumb cryosparcm test workers "${test_project}" --test launch
+'''
+    text, n = re.subn(r"^(APPTAINERENV_TERM=dumb cryosparcm test install)$",
+                      lambda m: launch_test + m.group(1), text, count=1, flags=re.M)
+    assert n == 1, "cryosparcm test install line not found in script.sh.erb"
 assert "<%" not in text, "script.sh.erb has ERB tags this test doesn't render"
 open(sys.argv[2], "w").write(text)
 EOF
@@ -192,7 +217,39 @@ test_install_passes() { # session
     note "no cryosparcm test install output"
     return 1
   fi
+  # script.sh runs with errexit, so it reaches `cryosparcm status` only if test install
+  # exited successfully (it does even when checks fail; those are marked ✕)
+  if ! grep -q '^+ cryosparcm status$' <<< "${results}"
+  then
+    note "cryosparcm test install didn't finish successfully"
+    return 1
+  fi
+  if ! grep -q '✓' <<< "${results}"
+  then
+    note "cryosparcm test install reported no passing checks"
+    return 1
+  fi
   local -r failures=$(grep '✕' <<< "${results}" | grep -v -E "${ignore}" || true)
+  [ -z "${failures}" ] || { sed 's/^/# /' <<< "${failures}"; return 1; }
+}
+
+# CryoSPARC's launch test (render_session's launch option) logs each job's final status,
+# e.g. "default - P1 J1: Job is in completed status." (it exits 0 either way).
+launch_test_passes() { # session
+  local -r results=$(sed -n '/^+ cryosparcm test workers /,/^+ cryosparcm test install$/p' "$1/output.log")
+  # script.sh reaches `cryosparcm test install` only if the launch test exited successfully
+  if ! grep -q '^+ cryosparcm test install$' <<< "${results}"
+  then
+    note "the launch test didn't run or didn't finish successfully"
+    return 1
+  fi
+  local -r statuses=$(grep -i -o 'Job is in [^ ]* status' <<< "${results}" || true)
+  if [ -z "${statuses}" ]
+  then
+    note "the launch test reported no job status"
+    return 1
+  fi
+  local -r failures=$(grep -i -v 'completed' <<< "${statuses}" || true)
   [ -z "${failures}" ] || { sed 's/^/# /' <<< "${failures}"; return 1; }
 }
 
@@ -212,20 +269,25 @@ last_mongod_got_sigterm() {
 }
 
 # Start a session and check it once it's up.
-start_session() { # name time_limit [userns]
+start_session() { # name time_limit [option...] (see render_session)
   local -r name=$1 session=${root}/$1
-  render_session "${name}" "${3:-}"
+  render_session "${name}" "${@:3}"
   submit "${name}" "$2"
   if ! wait_until 3600 ready_or_stopped "${session}" || ! session_ready "${session}"
   then
     not_ok "${name}: session becomes ready"
     show_log_tail "${session}"
+    abandon_session "${name}"
     return 1
   fi
   ok "${name}: session becomes ready"
   check "${name}: first login works" login_works "${session}"
   # script.sh runs `cryosparcm test install` after telling OOD the session is ready
   wait_until 600 startup_finished "${session}" || true
+  if [[ " ${*:3} " == *" launch "* ]]
+  then
+    check "${name}: a job launched by CryoSPARC on the worker completes" launch_test_passes "${session}"
+  fi
   check "${name}: cryosparcm test install passes" test_install_passes "${session}"
   note "${name}: CryoSPARC runs with $(container_mode "${session}") mode;" \
     "$(grep -o 'app_sessions warm-up write [12]: [0-9]* ms' "${session}/output.log" | paste -sd ' ')"
@@ -253,11 +315,32 @@ delete_session() { # name
   fi
 }
 
+# Cancel a session that's still queued or running after a failed check, so it can't overlap
+# the next one (same database and license), and wait out its shutdown.
+abandon_session() { # name
+  local -r session=${root}/$1
+  scancel "$(cat "${session}/jobid")" 2>/dev/null || true
+  if [ -e "${session}/output.log" ] && ! script_stopped "${session}"
+  then
+    wait_until 300 cancelled "${session}" || true
+    sleep 45
+  fi
+}
+
+# If this script stops early (e.g., Ctrl-C), don't leave a session queued or running.
+cancel_sessions() {
+  local -r jobids=$(cat "${root}"/*/jobid 2>/dev/null | paste -sd ' ')
+  [ -z "${jobids}" ] || scancel ${jobids} 2>/dev/null || true
+}
+trap cancel_sessions EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 ### Run
 echo "TAP version 13"
 note "database folder: ${database_folder}; partition ${PARTITION}, ${CPUS} CPUs, ${MEM}, ${GPUS} GPUs"
 
-if start_session fresh 00:30:00
+if start_session fresh 00:30:00 launch
 then
   check "fresh: no v4 backup reported" grep -q '^backup_dir: *$' "${root}/fresh/connection.yml"
   delete_session fresh
@@ -276,6 +359,7 @@ then
   else
     not_ok "walltime: time-limit signal stops CryoSPARC"
     show_log_tail "${root}/walltime"
+    abandon_session walltime
   fi
 fi
 

@@ -42,7 +42,7 @@ From: docker.io/rockylinux/rockylinux:8.10-ubi
 ##### remote image/package install
 ##### NOTE: at build time, need to copy in a script with environment variables settings, source, & delete
 #   curl -L https://get.cryosparc.com/download/master-v${VERSION}/${LICENSE_ID} | tar -C /opt -xzf -
-#   curl -L https://get.cryosparc.com/download/worker-v${VERISON}/${LICENSE_ID} | tar -C /opt -xzf -
+#   curl -L https://get.cryosparc.com/download/worker-v${VERSION}/${LICENSE_ID} | tar -C /opt -xzf -
 ########################################
 ##### local image/package install
     tar -C /opt -xzf /cryosparc-master_v{{ cryosparc_version }}.tar.gz 

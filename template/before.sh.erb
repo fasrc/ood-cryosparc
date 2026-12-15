@@ -10,8 +10,15 @@ trap 'clean_up 0' USR1
 # recovers from its journal on the next launch.
 trap 'clean_up 143' TERM
 
+# A requeued job (e.g., after a node failure or preemption) runs again in this session
+# directory, so remove the previous run's files that mark the session ready: those
+# script.sh writes for after.sh, and OOD's connection.yml (written once after.sh returns),
+# whose presence makes OOD show the session as running, with the previous node and port.
+rm -f "${BASH_SOURCE[0]%/*}"/{cryosparc_started,cryosparc_backup.tsv,connection.yml}
+
 # Echo a random base port in [min_port, max_port - count + 1] for which ports base through
-# base + count - 1 are all free on host (uses OOD's port_used helper, like find_port).
+# base + count - 1 are all unused on host when checked (uses OOD's port_used helper, like
+# find_port; nothing reserves them).
 find_port_block() {
   local -r host=$1 min_port=$2 max_port=$3 count=$4
   local base offset
@@ -19,7 +26,13 @@ find_port_block() {
   do
     for ((offset = 0; offset < count; offset++))
     do
-      port_used "${host}:$((base + offset))" && continue 2
+      port_used "${host}:$((base + offset))"
+      case $? in
+        0) continue 2 ;; # in use
+        1) ;; # unused
+        *) echo "error: can't check whether ports are in use (port_used found no working method)" >&2
+           return 1 ;;
+      esac
     done
     echo "${base}"
     return 0

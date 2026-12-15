@@ -21,8 +21,7 @@
   before upgrading your database to CryoSPARC v5, this app saved a backup to
   <code><%= ERB::Util.html_escape(backup_dir) %></code>, which uses <strong><%= ERB::Util.html_escape(backup_size) %></strong>.
   It's only needed to go back to CryoSPARC v4.
-  Once you're satisfied with v5, delete it to free the space, e.g.:
-  <code>rm -r '<%= ERB::Util.html_escape(backup_dir) %>'</code>
+  Once you're satisfied with v5, delete that folder to free the space.
 </div>
 <% end %>
 

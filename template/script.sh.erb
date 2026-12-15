@@ -14,7 +14,9 @@ export APPTAINERENV_CRYOSPARC_INSECURE=false
 export APPTAINERENV_CRYOSPARC_CLICK_WRAP=true
 # NOTE: CRYOSPARC_MONGO_FCV is set in Apptainer.def %environment (it depends on the
 # bundled MongoDB version); setting APPTAINERENV_CRYOSPARC_MONGO_FCV here would override it.
-if [ ${SLURM_GPUS:-0} -gt 0 ]
+# GPUs allocated on this node, however they were requested (--gpus=[type:]N, --gres, ...)
+gpus=${SLURM_GPUS_ON_NODE:-${SLURM_GPUS:-0}}
+if [[ ${gpus} =~ ^[0-9]+$ ]] && (( gpus > 0 ))
 then
   export APPTAINERENV_CRYOSPARC_USE_GPU=true
   export APPTAINER_NV=true
@@ -30,7 +32,11 @@ export APPTAINERENV_USER=$(id -un)
 readonly email="${APPTAINERENV_USER}@fas.rc"
 export APPTAINER_CLEANENV=true
 
-cryosparc_user_path="<%= context.database_folder %>"
+# Read form fields through quoted here-documents, so the shell doesn't interpret any
+# characters in them (such as $ ` " \).
+IFS= read -r cryosparc_user_path <<'END_OF_FORM_FIELD'
+<%= context.database_folder %>
+END_OF_FORM_FIELD
 
 # problems creating db at $HOME/cryosparc_db; must be a subdirectory
 if [ "${cryosparc_user_path}" = "${HOME}" ]
@@ -40,9 +46,12 @@ fi
 
 export APPTAINERENV_CRYOSPARC_DB_PATH=${cryosparc_user_path}/cryosparc_db
 
-readonly cryosparc_user_password="<%= context.cryosparc_user_password %>"
+IFS= read -r cryosparc_user_password <<'END_OF_FORM_FIELD'
+<%= context.cryosparc_user_password %>
+END_OF_FORM_FIELD
+readonly cryosparc_user_password
 
-mkdir -p ${cryosparc_user_path}/run
+mkdir -p "${cryosparc_user_path}/run"
 
 tmpdir=$(mktemp -d)
 export APPTAINER_BIND="${tmpdir}:/tmp,${cryosparc_user_path}/run:/opt/cryosparc_master/run"
@@ -94,7 +103,7 @@ services_outlive_exec() {
   sleep 2
   local result=1
   [ -s "${probe_dir}/version" ] && result=0
-  rm -r "${probe_dir}"
+  rm -rf "${probe_dir}" || true # cleanup only; don't fail startup over it
   return ${result}
 }
 
@@ -106,7 +115,7 @@ wait_for_database() {
   local -r db_port=$((APPTAINERENV_CRYOSPARC_BASE_PORT + 1))
   local -r timeout_s=600
   local -r start_s=${SECONDS}
-  until (exec 3<>"/dev/tcp/$(uname -n)/${db_port}") 2>/dev/null
+  until (exec 3<>"/dev/tcp/localhost/${db_port}") 2>/dev/null # mongod uses --bind_ip_all
   do
     if (( SECONDS - start_s >= timeout_s ))
     then
@@ -143,15 +152,94 @@ warm_up_app_sessions() {
 }
 
 # CryoSPARC v5 won't start on a database last used by v4 until `cryosparcm upgrade`
-# migrates it, which is one-way, so back the database up first.
+# migrates it, which is one-way, so back the database up first. The upgrade changes the
+# database before validating it and records the new version only at the end, so after it
+# fails or is interrupted, the database still reads as v4 but may be partly upgraded. So
+# back it up only before the first upgrade attempt, and record that backup in the database
+# itself (restoring a backup, which needs a new, empty database, clears the record): it's
+# the one to restore to go back to v4. Each backup is written to incomplete/ and its files
+# (named by time) moved up once it's done.
 readonly v4_backup_dir=${cryosparc_user_path}/cryosparc_v4_backup
-backup_and_upgrade_database() {
-  mkdir -p "${v4_backup_dir}"
-  cryosparcm database backup --output "${v4_backup_dir}"
-  if ! cryosparcm upgrade --yes
+readonly v4_backup_staging=${v4_backup_dir}/incomplete
+readonly v4_backup_pattern='^cryosparc_backup_[0-9_h]+\.archive$'
+# for the user to create, to retry an upgrade once without the backup recorded before it
+readonly retry_without_backup=${v4_backup_dir}/retry_upgrade_without_backup
+
+is_v4_backup() { # path
+  [[ -f $1 && -s $1 ]]
+}
+
+# Print the file name of the backup recorded before the first upgrade attempt, or nothing
+# if there hasn't been one; fail on any other result.
+recorded_v4_backup() {
+  local result
+  result=$(mongo_eval '
+    var a = db.ood_cryosparc_app.findOne({_id: "upgrade_attempted"});
+    print(a ? "backup " + a.backup : "none");' | tail -n 1)
+  if [[ ${result} == "backup "* && ${result#backup } =~ ${v4_backup_pattern} ]]
   then
-    echo "CryoSPARC database upgrade failed; the pre-upgrade backup is in ${v4_backup_dir}" >&2
-    report_v4_backup
+    echo "${result#backup }"
+  elif [ "${result}" != none ]
+  then
+    echo "Unexpected result checking for an earlier CryoSPARC database upgrade attempt:" \
+      "'${result}'" >&2
+    return 1
+  fi
+}
+
+backup_and_upgrade_database() {
+  # `cryosparcm upgrade` (like other commands that use CryoSPARC's core) needs the cache
+  # (Redis) running; `cryosparcm database backup` starts it, but a retry skips the backup.
+  cryosparcm start cache
+  local archive
+  archive=$(recorded_v4_backup)
+  if [ -z "${archive}" ]
+  then
+    rm -rf "${v4_backup_staging}" # left by a backup that failed or was interrupted
+    mkdir -p "${v4_backup_staging}"
+    cryosparcm database backup --output "${v4_backup_staging}"
+    local -a archives=("${v4_backup_staging}"/cryosparc_backup_*.archive)
+    archive=${archives[0]##*/}
+    if (( ${#archives[@]} != 1 )) || ! [[ ${archive} =~ ${v4_backup_pattern} ]] ||
+      ! is_v4_backup "${archives[0]}"
+    then
+      echo "Unexpected CryoSPARC database backup files in ${v4_backup_staging}" >&2
+      return 1
+    fi
+    mv "${v4_backup_staging}"/* "${v4_backup_dir}/"
+    rmdir "${v4_backup_staging}"
+    mongo_eval "db.ood_cryosparc_app.insertOne(
+      {_id: 'upgrade_attempted', backup: '${archive}', at: new Date()});"
+  elif is_v4_backup "${v4_backup_dir}/${archive}"
+  then
+    echo "Retrying the CryoSPARC database upgrade, which failed or was interrupted, without" \
+      "backing up the database again (the upgrade may have partly changed it)"
+  elif [ -e "${retry_without_backup}" ]
+  then
+    rm -f "${retry_without_backup}" # used once: each retry without the backup is asked for
+    echo "Retrying the CryoSPARC database upgrade without ${v4_backup_dir}/${archive}," \
+      "the missing or empty backup made before the first attempt, as requested by" \
+      "${retry_without_backup} (now deleted)"
+  else
+    # The attempt may have failed before changing the database, so don't upgrade it without
+    # a backup unless asked to.
+    cat >&2 <<END
+The CryoSPARC database upgrade failed or was interrupted before, and the backup made
+before it is missing or empty:
+  ${v4_backup_dir}/${archive}
+Stopping before retrying the upgrade. If the backup was moved, put it back. To retry the
+upgrade once without it, with no way back to CryoSPARC v4, create this empty file:
+  ${retry_without_backup}
+END
+    return 1
+  fi
+  # If validation finds errors, the upgrade still asks whether to send CryoSPARC an error
+  # report and (for invalid projects only) whether to detach those projects and continue;
+  # answer no to both (it then stops), rather than fail reading input that isn't there.
+  if ! cryosparcm upgrade --yes <<< $'n\nn'
+  then
+    echo "CryoSPARC database upgrade failed" >&2
+    report_v4_backup "${archive}"
     return 1
   fi
 }
@@ -160,18 +248,42 @@ backup_and_upgrade_database() {
 # launch: in this log, and on the OOD session card via a file in the session directory
 # that after.sh reads into connection.yml (conn_params in submit.yml.erb).
 readonly backup_info_file=$(dirname "$0")/cryosparc_backup.tsv
-report_v4_backup() {
+report_v4_backup() { # [file name of the backup recorded before the first upgrade attempt]
   [ -d "${v4_backup_dir}" ] || return 0
+  local -r recorded=${1:-}
+  if [ -n "${recorded}" ] && ! is_v4_backup "${v4_backup_dir}/${recorded}"
+  then
+    echo "Warning: ${v4_backup_dir}/${recorded}, the backup of your CryoSPARC v4 database" \
+      "made before upgrading it, is missing or empty" >&2
+    return 0
+  fi
+  local -a archives=("${v4_backup_dir}"/cryosparc_backup_*.archive)
+  if [ ! -e "${archives[0]}" ]
+  then
+    if [ -d "${v4_backup_staging}" ]
+    then
+      echo "Warning: the only backup of your CryoSPARC v4 database, in ${v4_backup_staging}," \
+        "is incomplete (the backup failed or was interrupted)" >&2
+    fi
+    return 0
+  fi
   local -r size=$(du -sh "${v4_backup_dir}" | cut -f1)
   printf '%s\t%s\n' "${v4_backup_dir}" "${size}" >| "${backup_info_file}"
-  cat <<EOF
-################################################################################
-# Backup of your CryoSPARC v4 database, made before upgrading it to v5:
-#   ${v4_backup_dir} (${size})
-# It's only needed to go back to CryoSPARC v4; delete it to free the space:
-#   rm -r '${v4_backup_dir}'
-################################################################################
-EOF
+  echo "################################################################################"
+  echo "# Backup of your CryoSPARC v4 database, made before upgrading it to v5:"
+  echo "#   ${v4_backup_dir} (${size})"
+  if [ -n "${recorded}" ]
+  then
+    echo "# To go back to CryoSPARC v4, restore the backup made before the upgrade:"
+    echo "#   ${recorded}"
+  else # e.g., the database was removed, or the record couldn't be read
+    echo "# The backup to restore to go back to CryoSPARC v4 is one of these, but which one"
+    echo "# can't be verified (the database's record of it is missing or couldn't be read):"
+    printf '#   %s\n' "${archives[@]##*/}"
+  fi
+  echo "# It's only needed to go back to CryoSPARC v4; delete it to free the space:"
+  echo "#   rm -r $(printf '%q' "${v4_backup_dir}")"
+  echo "################################################################################"
 }
 
 if services_outlive_exec
@@ -181,8 +293,10 @@ then
 else
   echo "Running CryoSPARC in an Apptainer instance (${apptainer_image} isn't kernel-mounted);" \
     "the Delete button will stop CryoSPARC's database uncleanly"
-  apptainer instance start "${apptainer_image}" cryosparc
-  apptainer_container=instance://cryosparc
+  # instance names are per user and node, so include the job ID
+  readonly instance_name=cryosparc_${SLURM_JOB_ID:-$$}
+  apptainer instance start "${apptainer_image}" "${instance_name}"
+  apptainer_container=instance://${instance_name}
 fi
 
 # Stop CryoSPARC cleanly whenever this script exits, including when clean.sh relays the
@@ -194,10 +308,13 @@ stop_cryosparc() {
   trap ':' INT TERM # don't let a second signal interrupt the shutdown
   set +o errexit
   cryosparcm stop
-  if [ "${apptainer_container}" = instance://cryosparc ]
+  if [[ ${apptainer_container} == instance://* ]]
   then
-    apptainer instance stop cryosparc
+    apptainer instance stop "${apptainer_container#instance://}"
   fi
+  # the container's /tmp, which holds CryoSPARC's particle cache (--ssdpath=/tmp below)
+  # on the node's local disk
+  rm -rf -- "${tmpdir:?}"
 }
 trap stop_cryosparc EXIT
 trap 'exit 143' INT TERM
@@ -216,14 +333,6 @@ then
   # like CryoSPARC's installer; `cryosparcm start` checks its free space before creating it
   mkdir -p "${APPTAINERENV_CRYOSPARC_DB_PATH}"
   cryosparcm start
-  # initial setup for new database
-  # Add a user account for the webapp (admin user by default)
-  cryosparcm createuser \
-    --email "${email}" \
-    --password "${cryosparc_user_password}" \
-    --username "${APPTAINERENV_USER}" \
-    --firstname "${APPTAINERENV_USER}" \
-    --lastname "${APPTAINERENV_USER}"  
 else
   # adapted from v5 `cryosparcm changeport`. The replica set member is stored as
   # localhost:<db port>, and the port changes every session, so always fix it
@@ -232,9 +341,18 @@ else
   wait_for_database
   cryosparcm database fixport
   running_version=$(mongo_eval 'var c = db.config.findOne({name: "running_version"}); print(c ? c.value : "");' | tail -n 1)
+  # Same rule as `cryosparcm upgrade`: v4 and older need the upgrade (it refuses v3 and
+  # older), v5 and newer don't, and no version means CryoSPARC never set this database up
+  # (a new installation). Stop before the FCV change below if the version isn't recognized.
   if [[ ${running_version} =~ ^v[0-4]\. ]]
   then
     backup_and_upgrade_database
+  elif [[ -n ${running_version} && ! ${running_version} =~ ^v[0-9]+\. ]]
+  then
+    echo "Unrecognized CryoSPARC version '${running_version}' in" \
+      "${APPTAINERENV_CRYOSPARC_DB_PATH}; stopping before upgrading it or changing its" \
+      "MongoDB feature compatibility version" >&2
+    exit 1
   fi
   # Raise the FCV (CRYOSPARC_MONGO_FCV, see Apptainer.def) only once the database is
   # v5-only, and before `restart`: `cryosparcm start` also sets it, but only after the
@@ -247,28 +365,27 @@ else
     exit 1
   fi
   mongo_eval "assert.commandWorked(db.adminCommand({setFeatureCompatibilityVersion: '${mongo_fcv}'}));"
-  report_v4_backup
-  cryosparcm restart
-  cryosparcm database check
-
-  if cryosparcm listusers | grep -w "${email}"
+  if [ -d "${v4_backup_dir}" ]
   then
-    cryosparcm resetpassword --email "${email}" --password "${cryosparc_user_password}"
-  else
-    cryosparcm createuser \
-      --email "${email}" \
-      --password "${cryosparc_user_password}" \
-      --username "${APPTAINERENV_USER}" \
-      --firstname "${APPTAINERENV_USER}" \
-      --lastname "${APPTAINERENV_USER}"  
-    cryosparcm updateuser \
-      --email "${email}" \
-      --username "${APPTAINERENV_USER}" \
-      --firstname "${APPTAINERENV_USER}" \
-      --lastname "${APPTAINERENV_USER}" \
-      --admin true \
-      --password "${cryosparc_user_password}"
+    # only a report, so carry on if the record can't be read
+    report_v4_backup "$(recorded_v4_backup || true)"
   fi
+  cryosparcm restart # which also checks the database
+fi
+
+# This user's CryoSPARC account, as an admin, with the password from the form. (`cryosparcm
+# user list` isn't usable for this: it cuts off long emails when not run in a terminal.)
+if ! ${new_db} && cryosparcm user exists --email "${email}"
+then
+  cryosparcm user resetpassword --email "${email}" --password "${cryosparc_user_password}"
+else
+  cryosparcm user create \
+    --email "${email}" \
+    --password "${cryosparc_user_password}" \
+    --username "${APPTAINERENV_USER}" \
+    --firstname "${APPTAINERENV_USER}" \
+    --lastname "${APPTAINERENV_USER}" \
+    --role admin
 fi
 
 warm_up_app_sessions || echo "Warning: app_sessions warm-up failed; the first CryoSPARC login may return to the login page (log in again)" >&2
@@ -279,7 +396,7 @@ warm_up_app_sessions || echo "Warning: app_sessions warm-up failed; the first Cr
 # lane not existing yet (new database), since remove_lane raises NotFound in that case.
 cryosparcm cli '[api.resources.remove_lane(l.name) for l in api.resources.find_lanes() if l.name == "default"]'
 # Restrict CPU & memory to Slurm-allocated amount (v5 accepts these on initial connect)
-cryosparcw connect --ssdpath=/tmp --master $(uname -n) --worker $(uname -n) --port ${APPTAINERENV_CRYOSPARC_BASE_PORT} --cpus ${SLURM_CPUS_PER_TASK} --rams $((SLURM_MEM_PER_NODE/8000)) "${connect_gpu_args[@]}"
+cryosparcw connect --ssdpath=/tmp --master $(uname -n) --worker $(uname -n) --port ${APPTAINERENV_CRYOSPARC_BASE_PORT} --cpus ${SLURM_CPUS_PER_TASK} --rams $(( SLURM_MEM_PER_NODE >= 8000 ? SLURM_MEM_PER_NODE / 8000 : 1 )) "${connect_gpu_args[@]}"
 
 # Tell after.sh that CryoSPARC is ready to use: the web app opens its port during
 # `cryosparcm start`/`restart`, before the user account and worker are set up above.
@@ -289,9 +406,9 @@ touch "$(dirname "$0")/cryosparc_started"
 # https://guide.cryosparc.com/setup-configuration-and-management/software-system-guides/guide-installation-testing-with-cryosparcm-test
 # doesn't take long to run; enabled to serve as a sanity check
 APPTAINERENV_TERM=dumb cryosparcm test install
-##### uncomment below to test gpu / tensorflow / pytorch (after creating a project)
+##### uncomment below to test gpu / pytorch (after creating a project; v5 has no tensorflow test)
 #CRYOSPARC_TEST_PROJECT=P2 # create this project before testing
-#APPTAINERENV_TERM=dumb cryosparcm test workers ${CRYOSPARC_TEST_PROJECT} --test gpu --test-tensorflow --test-pytorch
+#APPTAINERENV_TERM=dumb cryosparcm test workers ${CRYOSPARC_TEST_PROJECT} --test gpu --test-pytorch
 ##### uncomment above to test
 
 # FIXME

@@ -19,7 +19,7 @@ The CryoSPARC master can be accessed from a browser inside an OOD Remote Desktop
 - Launches CryoSPARC master and worker processes on a single compute node
 - Supports CPU and GPU allocations through Slurm
 - Provides launch-form controls for partition, memory, cores, GPUs, wall time, reservation, and Slurm account
-- Uses a Apptainer image built from the CryoSPARC master and worker tarballs
+- Uses an Apptainer image built from the CryoSPARC master and worker tarballs
 - Supports a persistent user-selected CryoSPARC database path
 - Backs up and upgrades a database last used by CryoSPARC v4, and reports the backup's location and size on the session page until it's deleted
 - Stops CryoSPARC cleanly about 5 minutes before the session's time limit (Slurm `--signal=B:USR1@300`)
@@ -34,6 +34,7 @@ The CryoSPARC master can be accessed from a browser inside an OOD Remote Desktop
 - Slurm environment variables available to the job
 - CryoSPARC master and worker installed in the container image
 - A writable shared filesystem path for each user's CryoSPARC database and run directories
+- Apptainer configured to bind the filesystems that hold users' database folders and CryoSPARC project and data directories into containers (`bind path` in `apptainer.conf`). The app binds only its own run directory and `/tmp`.
 - GPU-enabled nodes and compatible NVIDIA runtime support if users request GPUs
 - Operating system: [TODO: document tested compute-node operating systems]
 
@@ -106,7 +107,7 @@ Edit [template/script.sh.erb](template/script.sh.erb) and update these site-spec
 
 | Value | Current value | Change to |
 |-------|---------------|-----------|
-| `apptainer_image` | `/n/sw/apptainer_images/OOD/cryosparc/cryosparc_v5.1.3.sif` | Absolute path to your built CryoSPARC SIF image |
+| `apptainer_image` | `/n/sw/singularity_images/OOD/cryosparc/cryosparc_v5.1.3.sif` | Absolute path to your built CryoSPARC SIF image |
 | `email` domain | `${USER}@fas.rc` | Your site's CryoSPARC user email convention |
 
 #### template/before.sh.erb Values
@@ -165,9 +166,15 @@ To verify the app launches:
 CryoSPARC v5 won't start on a database last used by CryoSPARC v4 until `cryosparcm upgrade` migrates it, and the migration is one-way. On the first launch with such a database, the app:
 
 1. Backs up the database with `cryosparcm database backup` to `cryosparc_v4_backup/` in the selected database folder.
-2. Runs `cryosparcm upgrade --yes`. This launch takes longer than usual, depending on the database size.
+2. Runs `cryosparcm upgrade --yes`. This launch takes longer than usual: CryoSPARC says the upgrade typically takes less than an hour, but can take hours for a very large database or on a slow filesystem. Request enough time for it. If the session's time limit interrupts the upgrade, the database is left partly upgraded.
 
-The session page and `output.log` show the backup's path and size on every launch until the backup is deleted. It's only needed to go back to CryoSPARC v4. If the upgrade fails (e.g., the database fails CryoSPARC's validation), the session ends, the backup is kept, and `output.log` shows CryoSPARC's errors.
+The session page and `output.log` show the backup's path and size on every launch until the backup is deleted. It's only needed to go back to CryoSPARC v4. `output.log` also names the backup file to restore. The database records which backup was made before its first upgrade attempt. If that record is missing or can't be read (e.g., the database was removed), `output.log` lists the folder's backups without naming one.
+
+If the upgrade fails (e.g., the database fails CryoSPARC's validation), the session ends, the backup is kept, and `output.log` shows CryoSPARC's errors. The upgrade changes the database before validating it, so the database may then be partly upgraded. The next launch retries the upgrade without backing up again, so the folder keeps only backups of the database as v4 left it. If the recorded backup is missing or empty, the launch stops before retrying. Put the backup back, or, to retry once without it, create an empty `retry_upgrade_without_backup` file in the backup folder. The launch deletes that file when it retries. Restoring a backup requires a new, empty database folder, so after a restore the next launch backs up again.
+
+To go back to CryoSPARC v4, restore the backup with CryoSPARC v4's `cryosparcm restore` into a new, empty database folder, using a v4 image outside this app.
+
+If the backup itself fails or is interrupted, the database isn't changed. Its partial files stay in the backup folder's `incomplete/` subfolder until the next launch makes a new backup.
 
 ### SSH tunnel command does not connect
 
@@ -186,7 +193,7 @@ The session page and `output.log` show the backup's path and size on every launc
 
 1. Confirm the user is logging in with the email shown on the session page.
 2. Confirm the password matches the value entered in the launch form.
-3. Check `output.log` for `cryosparcm createuser`, `resetpassword`, or `updateuser` errors.
+3. Check `output.log` for `cryosparcm user exists`, `user resetpassword`, or `user create` errors.
 
 If the first login after a launch returns to the login page but the second one works, check the CryoSPARC database folder's `run/app.log` for `App session not found`. CryoSPARC's login code doesn't wait for the new session to be saved to the database before it checks for it, and the first write after the database starts can be slow on network storage. `template/script.sh.erb` writes a dummy session at startup to absorb that delay; `output.log` shows how long the `app_sessions warm-up write`s took.
 
@@ -205,7 +212,7 @@ If the first login after a launch returns to the login page but the second one w
 
 [test/run.sh](test/run.sh) checks the app's session lifecycle with real CryoSPARC, without OOD. From a login node, it builds session directories from the current templates and runs them through OOD's job script ([test/ood_wrapper.sh.in](test/ood_wrapper.sh.in)). It submits them to Slurm one at a time against a new database:
 
-1. **fresh**: new database, stopped with `scancel` (like the **Delete** button)
+1. **fresh**: new database; runs CryoSPARC's worker launch test (a job that CryoSPARC's scheduler launches on the worker); stopped with `scancel` (like the **Delete** button)
 2. **walltime**: restart on the same database, stopped by the time-limit signal
 3. **instance**: restart forced into Apptainer instance mode, then **Delete**
 4. **recover**: restart after the previous session's unclean database shutdown, then **Delete**
@@ -218,7 +225,7 @@ read -rs CRYOSPARC_LICENSE_ID && export CRYOSPARC_LICENSE_ID
 IMAGE=/path/to/cryosparc.sif test/run.sh /shared/storage/ood-cryosparc-test/run1
 ```
 
-`IMAGE` defaults to `apptainer_image` in `template/script.sh.erb`. `PARTITION`, `CPUS`, `MEM`, and `GPUS` set the job resources (defaults: `test`, 4, 32G, 0). It takes about 20–30 minutes plus queue time, and waits on files rather than polling Slurm. A license ID can only be used by one running CryoSPARC instance at a time, so don't run it while a CryoSPARC session with the same license is running. It doesn't test the OOD form or session page, GPU worker jobs, or upgrading a v4 database.
+`IMAGE` defaults to `apptainer_image` in `template/script.sh.erb`. `PARTITION`, `CPUS`, `MEM`, and `GPUS` set the job resources (defaults: `test`, 4, 32G, 0). It takes about 20–30 minutes plus queue time, and waits on files rather than polling Slurm. A license ID can only be used by one running CryoSPARC instance at a time, so don't run it while a CryoSPARC session with the same license is running. It doesn't test the OOD form or session page, processing jobs beyond the launch test, or upgrading a v4 database.
 
 ### CryoSPARC's validation workflow
 
