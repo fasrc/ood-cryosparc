@@ -6,15 +6,18 @@ attributes:
   cryosparc_license:
     label: "CryoSPARC license ID"
     widget: text_field
+    required: true
     help: |
       Paste your license ID here to get started. Please get your own license ID free of charge for non-profit academic use from <a href="https://cryosparc.com/download" target="_blank">here</a>.
   database_folder:
     help: |
-      Select a directory to store CryoSPARC database and run directories. Can be a path to an existing CryoSPARC database, but you must have write access to the database files.
+      Select a directory to store CryoSPARC database and run directories, as an absolute path (or one starting with ~/ for your home directory). Can be a path to an existing CryoSPARC database, but you must have write access to the database files.
     widget: text_field
+    required: true
   cryosparc_user_password:
     label: "cryoSPARC password"
     widget: text_field
+    required: true
     help: |
       Enter a password to use for this cryoSPARC session. Your cryosparc user name will be your FAS RC user name.
   bc_queue:
@@ -43,7 +46,7 @@ attributes:
   custom_num_gpus:
     label: "Number of GPUs"
     value: <%= defined?(@custom_num_gpus) ? @custom_num_gpus : 1 %>
-#   min: <%= defined?(@custom_num_gpus_min) ? @custom_num_gpus_min : 1 %>
+    min: <%= defined?(@custom_num_gpus_min) ? @custom_num_gpus_min : 0 %>
     step: 1
     max: <%= defined?(@custom_num_gpus_max) ? @custom_num_gpus_max : 4 %>
     widget: number_field

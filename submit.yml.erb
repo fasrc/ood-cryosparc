@@ -1,12 +1,23 @@
 # Job submission configuration file
 batch_connect:
   template: "basic"
+  # Set in template/after.sh; shown on the session card by view.html.erb
+  conn_params:
+    - backup_dir
+    - backup_size
+    - backup_deletable
 script:
-  reservation_id: <%= custom_reservation %>
+  <%- unless custom_reservation.blank? -%>
+  # quoted, so YAML doesn't read e.g. 0012 or "on" as a number or boolean
+  reservation_id: '<%= custom_reservation.strip.gsub("'", "''") %>'
+  <%- end -%>
   native:
-    - "--mem=<%= custom_memory_per_node.blank? ? 2 : custom_memory_per_node.to_s %>G"
+    - "--mem=<%= custom_memory_per_node.blank? ? 32 : custom_memory_per_node.to_s %>G"
     - "--time=<%= custom_time.blank? ? "04:00:00" : custom_time.to_s %>"
-    - "--cpus-per-task=<%= custom_num_cores.blank? ? 1 : custom_num_cores.to_i %>"
+    - "--cpus-per-task=<%= custom_num_cores.blank? ? 4 : custom_num_cores.to_i %>"
+    # Ask Slurm to send USR1 to the batch shell alone ~5 min before the time limit, so
+    # template/before.sh.erb can stop CryoSPARC cleanly before Slurm kills the job
+    - "--signal=B:USR1@300"
    <%- if !custom_num_gpus.to_i.zero? -%>
     - "--gpus=<%= custom_num_gpus.to_i %>"
    <%- end -%>

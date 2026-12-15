@@ -2,33 +2,58 @@
 
 set -o errexit -o nounset -o pipefail -o xtrace
 
-readonly apptainer_image=/n/sw/singularity_images/OOD/cryosparc/cryosparc_v4.7.1.sif # CUSTOMIZE
+readonly apptainer_image=/n/sw/singularity_images/OOD/cryosparc/cryosparc_v5.1.3.sif # CUSTOMIZE
 # CryoSPARC license
 #
 export APPTAINERENV_CRYOSPARC_LICENSE_ID="<%= context.cryosparc_license %>"
 export APPTAINERENV_CRYOSPARC_DB_ENABLE_AUTH=false
 export APPTAINERENV_CRYOSPARC_FORCE_HOSTNAME=true
-export APPTAINERENV_CRYOSPARC_BASE_PORT=${port} # ${port}...${port}+7 will be used
+export APPTAINERENV_CRYOSPARC_BASE_PORT=${port} # ${port}...${port}+9 will be used (see before.sh.erb)
 export APPTAINERENV_CRYOSPARC_DEVELOP=false
 export APPTAINERENV_CRYOSPARC_INSECURE=false
 export APPTAINERENV_CRYOSPARC_CLICK_WRAP=true
-# Prefer the CryoSPARC worker environment's libstdc++: Rocky 8's older system
-# libstdc++ lacks GLIBCXX_3.4.29, which llvmlite requires after CUDA imports.
-export APPTAINERENV_LD_LIBRARY_PATH=/opt/cryosparc_worker/deps/anaconda/envs/cryosparc_worker_env/lib
-if [ ${SLURM_GPUS:-0} -gt 0 ]
+# NOTE: CRYOSPARC_MONGO_FCV is set in Apptainer.def %environment (it depends on the
+# bundled MongoDB version); setting APPTAINERENV_CRYOSPARC_MONGO_FCV here would override it.
+# GPUs allocated on this node, however they were requested (--gpus=[type:]N, --gres, ...)
+gpus=${SLURM_GPUS_ON_NODE:-${SLURM_GPUS:-0}}
+if [[ ${gpus} =~ ^[0-9]+$ ]] && (( gpus > 0 ))
 then
   export APPTAINERENV_CRYOSPARC_USE_GPU=true
   export APPTAINER_NV=true
+  connect_gpu_args=()
 else
   export APPTAINERENV_CRYOSPARC_USE_GPU=false
   export APPTAINER_NV=false
+  # otherwise `cryosparcw connect` fails loading libcuda.so.1 (not bound without --nv)
+  connect_gpu_args=(--no-gpu)
 fi
 export APPTAINERENV_PYTHONNOUSERSITE=1
 export APPTAINERENV_USER=$(id -un)
 readonly email="${APPTAINERENV_USER}@fas.rc"
 export APPTAINER_CLEANENV=true
 
-cryosparc_user_path="<%= context.database_folder %>"
+# Read form fields through quoted here-documents, so the shell doesn't interpret any
+# characters in them (such as $ ` " \).
+IFS= read -r cryosparc_user_path <<'END_OF_FORM_FIELD'
+<%= context.database_folder %>
+END_OF_FORM_FIELD
+# The form field isn't expanded by a shell, so expand a leading ~ (the home directory) here,
+# and drop any trailing / (so that ~/ is the home directory, handled below).
+if [[ ${cryosparc_user_path} == '~' || ${cryosparc_user_path} == '~/'* ]]
+then
+  cryosparc_user_path=${HOME}${cryosparc_user_path#'~'}
+fi
+while [[ ${cryosparc_user_path} == ?*/ ]]
+do
+  cryosparc_user_path=${cryosparc_user_path%/}
+done
+# A relative path would be relative to this session's directory.
+if [[ ${cryosparc_user_path} != /* ]]
+then
+  echo "error: the database folder must be an absolute path (or start with ~/):" \
+    "'${cryosparc_user_path}'" >&2
+  exit 1
+fi
 
 # problems creating db at $HOME/cryosparc_db; must be a subdirectory
 if [ "${cryosparc_user_path}" = "${HOME}" ]
@@ -38,26 +63,373 @@ fi
 
 export APPTAINERENV_CRYOSPARC_DB_PATH=${cryosparc_user_path}/cryosparc_db
 
-readonly cryosparc_user_password="<%= context.cryosparc_user_password %>"
+IFS= read -r cryosparc_user_password <<'END_OF_FORM_FIELD'
+<%= context.cryosparc_user_password %>
+END_OF_FORM_FIELD
+readonly cryosparc_user_password
 
-mkdir -p ${cryosparc_user_path}/run
+mkdir -p "${cryosparc_user_path}/run"
+
+# Only one session at a time may use a database folder. A second one would fail anyway (its
+# mongod can't lock the database files), but only after its supervisord had replaced the
+# first session's files in run/, such as the PID file wait_for_supervisord reads. So hold
+# a lock on the folder until this script exits. On NFS mounted without local_lock (as
+# here), the server holds it, so it works across nodes.
+readonly session_lock=${cryosparc_user_path}/run/ood_session.lock
+exec 9>>"${session_lock}"
+flock --nonblock 9 && lock_status=0 || lock_status=$?
+case ${lock_status} in
+  0) # who holds it, for a session that finds it locked (written by a child process,
+     # since closing a file can release the closing process's locks on some filesystems)
+     (echo "job ${SLURM_JOB_ID:-?} on $(uname -n)" >| "${session_lock}") ;;
+  1) echo "error: ${cryosparc_user_path} is in use by another CryoSPARC session" \
+       "($(cat "${session_lock}" 2>/dev/null)); stop that session first" >&2
+     exit 1 ;;
+  # without file locking on this filesystem, mongod couldn't lock its database files either
+  *) echo "error: can't lock ${session_lock} (flock exit status ${lock_status}); the" \
+       "database folder must be on a filesystem that supports file locking" >&2
+     exit 1 ;;
+esac
 
 tmpdir=$(mktemp -d)
+trap 'rm -rf -- "${tmpdir:?}"' EXIT # until stop_cryosparc (below) takes over
 export APPTAINER_BIND="${tmpdir}:/tmp,${cryosparc_user_path}/run:/opt/cryosparc_master/run"
 
+# CryoSPARC v5 removes all CRYOSPARC_* variables from the environment of the jobs it
+# launches (get_launch_env in core/processing.py), so jobs read their settings only from
+# config.sh, as in a regular install; without this, every job fails at once with
+# "CRYOSPARC_BASE_PORT is not set in /opt/cryosparc_master/config.sh" in its job.log.
+# Write the CRYOSPARC_* settings the container sees (those above, and those in the image's
+# %environment, such as CRYOSPARC_FORCE_USER) to a config.sh for the master and the worker.
+readonly cryosparc_config=$(dirname "$0")/cryosparc_config.sh
+(
+  umask 077 # it contains the license ID
+  apptainer exec "${apptainer_image}" bash -c \
+    'for var in ${!CRYOSPARC_@}; do printf "export %s=%q\n" "${var}" "${!var}"; done' \
+    > "${cryosparc_config}"
+)
+APPTAINER_BIND+=",${cryosparc_config}:/opt/cryosparc_master/config.sh:ro"
+APPTAINER_BIND+=",${cryosparc_config}:/opt/cryosparc_worker/config.sh:ro"
+
+# What `apptainer exec` runs commands in: the image, or an instance of it (set below).
+apptainer_container=
 cryosparcm() {
-  apptainer exec instance://cryosparc cryosparcm "$@"
+  apptainer exec "${apptainer_container}" cryosparcm "$@"
 }
 
 cryosparcw() {
-  apptainer exec instance://cryosparc cryosparcw "$@"
+  apptainer exec "${apptainer_container}" cryosparcw "$@"
 }
 
-# An instance is used to support sites that use non-setuid mode, to avoid
-# squashfuse_ll terminating prematurely when supervisord daemonizes
-apptainer instance start "${apptainer_image}" cryosparc
+# CryoSPARC's services (supervisord, mongod, ...) daemonize, so they must outlive the
+# `apptainer exec` that starts them. Whether they can depends on how the image is mounted:
+# - By the kernel (setuid Apptainer with `allow setuid-mount squashfs = yes`): they can,
+#   so each command runs in its own `apptainer exec`. The services are then ordinary
+#   processes in the job, so when Slurm sends SIGTERM to every process in the job (Delete
+#   button), supervisord and mongod shut down cleanly.
+# - By squashfuse (unprivileged Apptainer, and setuid Apptainer's default `allow
+#   setuid-mount squashfs = iflimited`): Apptainer ends the mount when the exec exits, so
+#   the services run in an Apptainer instance. But Slurm's SIGTERM ends the instance at
+#   once, so Delete stops mongod uncleanly (it recovers from its journal on the next launch).
+# Test which applies: can a process started by an exec still read the image after the
+# exec has exited (and Apptainer has cleaned up after it)?
+services_outlive_exec() {
+  local -r probe_dir=$(mktemp -d)
+  apptainer exec --bind "${probe_dir}:/probe" "${apptainer_image}" sh -c \
+    'setsid sh -c "until [ -e /probe/exec_exited ]; do sleep 0.1; done; cat /opt/cryosparc_master/version > /probe/version" </dev/null >/dev/null 2>&1 &' \
+    >/dev/null 2>&1
+  touch "${probe_dir}/exec_exited"
+  sleep 2
+  local result=1
+  [ -s "${probe_dir}/version" ] && result=0
+  rm -rf "${probe_dir}" || true # cleanup only; don't fail startup over it
+  return ${result}
+}
 
+# `cryosparcm start database` returns once supervisord has spawned mongod, but mongod can
+# take minutes to start listening on network storage (crash recovery, or adjusting table
+# settings on a database last used with FCV 3.6 / CryoSPARC v4), and
+# `cryosparcm database fixport` fails immediately if it can't connect.
+wait_for_database() {
+  local -r db_port=$((APPTAINERENV_CRYOSPARC_BASE_PORT + 1))
+  local -r timeout_s=600
+  local -r start_s=${SECONDS}
+  until (exec 3<>"/dev/tcp/localhost/${db_port}") 2>/dev/null # mongod uses --bind_ip_all
+  do
+    if (( SECONDS - start_s >= timeout_s ))
+    then
+      echo "CryoSPARC database not accepting connections on port ${db_port} after ${timeout_s}s" >&2
+      tail -n 30 "${cryosparc_user_path}/run/database.log" >&2
+      return 1
+    fi
+    sleep 5
+  done
+}
+
+# Run mongo shell JavaScript once the database is primary (~2 s after fixport).
+mongo_eval() {
+  cryosparcm mongo --quiet --eval "
+    assert.soon(function() { return db.isMaster().ismaster; }, 'database did not become primary', 60000);
+    $1"
+}
+
+# CryoSPARC's login handler saves the new web session to MongoDB without waiting for the
+# write, then immediately asks the API to look the session up. The first write to the
+# sessions collection after mongod starts is slow with the database on network storage,
+# so the first login after every start lost that race ("App session not found" in
+# run/app.log) and the browser returned to the login page. Write (and delete) a dummy
+# session to pay that cost here; the timings show whether the first write is still slow.
+warm_up_app_sessions() {
+  mongo_eval '
+    var id = "ood-warmup-" + ObjectId().str;
+    for (var i = 1; i <= 2; i++) {
+      var start = Date.now();
+      db.app_sessions.updateOne({_id: id}, {$set: {session: "{}", expires: new Date(0)}}, {upsert: true});
+      print("app_sessions warm-up write " + i + ": " + (Date.now() - start) + " ms");
+    }
+    db.app_sessions.deleteOne({_id: id});'
+}
+
+# CryoSPARC v5 won't start on a database last used by v4 until `cryosparcm upgrade`
+# migrates it, which is one-way, so back the database up first. The upgrade changes the
+# database before validating it and records the new version only at the end, so after it
+# fails or is interrupted, the database still reads as v4 but may be partly upgraded. So
+# back it up only before the first upgrade attempt, and record that backup in the database
+# itself (restoring a backup, which needs a new, empty database, clears the record): it's
+# the one to restore to go back to v4. Each backup is written to incomplete/ and its files
+# (named by time) moved up once it's done.
+readonly v4_backup_dir=${cryosparc_user_path}/cryosparc_v4_backup
+readonly v4_backup_staging=${v4_backup_dir}/incomplete
+readonly v4_backup_pattern='^cryosparc_backup_[0-9_h]+\.archive$'
+# for the user to create, to retry an upgrade once without the backup recorded before it
+readonly retry_without_backup=${v4_backup_dir}/retry_upgrade_without_backup
+
+is_v4_backup() { # path
+  [[ -f $1 && -s $1 ]]
+}
+
+# Print the file name of the backup recorded before the first upgrade attempt, or nothing
+# if there hasn't been one; fail on any other result.
+recorded_v4_backup() {
+  local result
+  result=$(mongo_eval '
+    var a = db.ood_cryosparc_app.findOne({_id: "upgrade_attempted"});
+    print(a ? "backup " + a.backup : "none");' | tail -n 1)
+  if [[ ${result} == "backup "* && ${result#backup } =~ ${v4_backup_pattern} ]]
+  then
+    echo "${result#backup }"
+  elif [ "${result}" != none ]
+  then
+    echo "Unexpected result checking for an earlier CryoSPARC database upgrade attempt:" \
+      "'${result}'" >&2
+    return 1
+  fi
+}
+
+backup_and_upgrade_database() {
+  # `cryosparcm upgrade` (like other commands that use CryoSPARC's core) needs the cache
+  # (Redis) running; `cryosparcm database backup` starts it, but a retry skips the backup.
+  cryosparcm start cache
+  local archive
+  archive=$(recorded_v4_backup)
+  if [ -z "${archive}" ]
+  then
+    rm -rf "${v4_backup_staging}" # left by a backup that failed or was interrupted
+    mkdir -p "${v4_backup_staging}"
+    cryosparcm database backup --output "${v4_backup_staging}"
+    local -a archives=("${v4_backup_staging}"/cryosparc_backup_*.archive)
+    archive=${archives[0]##*/}
+    if (( ${#archives[@]} != 1 )) || ! [[ ${archive} =~ ${v4_backup_pattern} ]] ||
+      ! is_v4_backup "${archives[0]}"
+    then
+      echo "Unexpected CryoSPARC database backup files in ${v4_backup_staging}" >&2
+      return 1
+    fi
+    mv "${v4_backup_staging}"/* "${v4_backup_dir}/"
+    rmdir "${v4_backup_staging}"
+    mongo_eval "db.ood_cryosparc_app.insertOne(
+      {_id: 'upgrade_attempted', backup: '${archive}', at: new Date()});"
+  elif is_v4_backup "${v4_backup_dir}/${archive}"
+  then
+    echo "Retrying the CryoSPARC database upgrade, which failed or was interrupted, without" \
+      "backing up the database again (the upgrade may have partly changed it)"
+  elif [ -e "${retry_without_backup}" ]
+  then
+    rm -f "${retry_without_backup}" # used once: each retry without the backup is asked for
+    echo "Retrying the CryoSPARC database upgrade without ${v4_backup_dir}/${archive}," \
+      "the missing or empty backup made before the first attempt, as requested by" \
+      "${retry_without_backup} (now deleted)"
+  else
+    # The attempt may have failed before changing the database, so don't upgrade it without
+    # a backup unless asked to.
+    cat >&2 <<END
+The CryoSPARC database upgrade failed or was interrupted before, and the backup made
+before it is missing or empty:
+  ${v4_backup_dir}/${archive}
+Stopping before retrying the upgrade. If the backup was moved, put it back. To retry the
+upgrade once without it, with no way back to CryoSPARC v4, create this empty file:
+  ${retry_without_backup}
+END
+    return 1
+  fi
+  # If validation finds errors, the upgrade still asks whether to send CryoSPARC an error
+  # report and (for invalid projects only) whether to detach those projects and continue;
+  # answer no to both (it then stops), rather than fail reading input that isn't there.
+  if ! cryosparcm upgrade --yes <<< $'n\nn'
+  then
+    echo "CryoSPARC database upgrade failed" >&2
+    report_v4_backup "${archive}" upgrade_failed
+    return 1
+  fi
+}
+
+# While the pre-upgrade backup exists, report its path and size prominently on every
+# launch: in this log, and on the OOD session card via a file in the session directory
+# that after.sh reads into connection.yml (conn_params in submit.yml.erb).
+readonly backup_info_file=$(dirname "$0")/cryosparc_backup.tsv
+# Usage: report_v4_backup [file name of the backup recorded before the first upgrade
+# attempt [upgrade_failed]]
+report_v4_backup() {
+  [ -d "${v4_backup_dir}" ] || return 0
+  local -r recorded=${1:-} upgrade_failed=${2:-}
+  if [ -n "${recorded}" ] && ! is_v4_backup "${v4_backup_dir}/${recorded}"
+  then
+    echo "Warning: ${v4_backup_dir}/${recorded}, the backup of your CryoSPARC v4 database" \
+      "made before upgrading it, is missing or empty" >&2
+    return 0
+  fi
+  local -a archives=("${v4_backup_dir}"/cryosparc_backup_*.archive)
+  if [ ! -e "${archives[0]}" ]
+  then
+    if [ -d "${v4_backup_staging}" ]
+    then
+      echo "Warning: the only backup of your CryoSPARC v4 database, in ${v4_backup_staging}," \
+        "is incomplete (the backup failed or was interrupted)" >&2
+    fi
+    return 0
+  fi
+  local -r size=$(du -sh "${v4_backup_dir}" | cut -f1)
+  # Deleting the folder is safe only if its one backup is the one this database records as
+  # made before its own upgrade, which then succeeded. Otherwise (e.g., the upgraded
+  # database was removed and this is a new one, the record couldn't be read, or the folder
+  # also has a backup of another database), it may hold the only copy of a v4 database.
+  local deletable=false
+  [ -n "${recorded}" ] && [ -z "${upgrade_failed}" ] && (( ${#archives[@]} == 1 )) &&
+    deletable=true
+  printf '%s\t%s\t%s\n' "${v4_backup_dir}" "${size}" "${deletable}" >| "${backup_info_file}"
+  echo "################################################################################"
+  echo "# Backup of a CryoSPARC v4 database, made before upgrading it to v5:"
+  echo "#   ${v4_backup_dir} (${size})"
+  if [ -n "${recorded}" ]
+  then
+    echo "# To go back to CryoSPARC v4, restore the backup made before the upgrade:"
+    echo "#   ${recorded}"
+    if (( ${#archives[@]} > 1 ))
+    then
+      echo "# The folder also has backups this database has no record of:"
+      local archive
+      for archive in "${archives[@]##*/}"
+      do
+        [ "${archive}" = "${recorded}" ] || echo "#   ${archive}"
+      done
+    fi
+  else
+    echo "# This database has no record of it (e.g., the upgraded database was removed, or"
+    echo "# the record couldn't be read), so which backup is which can't be verified:"
+    printf '#   %s\n' "${archives[@]##*/}"
+  fi
+  if [ -n "${upgrade_failed}" ]
+  then
+    echo "# Keep it: the upgrade failed, so the database may be partly upgraded, and the next"
+    echo "# launch needs the backup to retry the upgrade (see the README)."
+  elif ${deletable}
+  then
+    echo "# It's only needed to go back to CryoSPARC v4; delete it to free the space:"
+    echo "#   rm -r $(printf '%q' "${v4_backup_dir}")"
+  else
+    echo "# Keep the folder unless you're sure you don't need it: it may hold the only copy"
+    echo "# of a CryoSPARC v4 database whose data isn't in this one."
+  fi
+  echo "################################################################################"
+}
+
+if services_outlive_exec
+then
+  echo "Running CryoSPARC with apptainer exec (the kernel mounts ${apptainer_image})"
+  apptainer_container=${apptainer_image}
+else
+  echo "Running CryoSPARC in an Apptainer instance (${apptainer_image} isn't kernel-mounted);" \
+    "the Delete button will stop CryoSPARC's database uncleanly"
+  # instance names are per user and node, so include the job ID
+  readonly instance_name=cryosparc_${SLURM_JOB_ID:-$$}
+  apptainer instance start "${apptainer_image}" "${instance_name}"
+  apptainer_container=instance://${instance_name}
+fi
+
+# Stop CryoSPARC cleanly whenever this script exits, including when clean.sh relays the
+# USR1 that Slurm sends ~5 min before the time limit (see before.sh.erb); otherwise Slurm
+# kills mongod along with the job, and the next session's mongod must run crash recovery
+# before it accepts connections.
+#
+# On Delete, Slurm's SIGTERM also reaches supervisord, which starts stopping CryoSPARC's
+# services itself, so `cryosparcm stop` fails at once (SHUTDOWN_STATE) without waiting for
+# them. But Slurm kills whatever is left of the job as soon as this script exits, which
+# cut mongod's clean shutdown short 1-3 s into it in testing. So also wait for supervisord
+# to exit, which it does once mongod has stopped (or after giving it 120 s, stopwaitsecs in
+# its config); on Delete, Slurm's KillWait still ends the wait.
+# Whether a process is this user's CryoSPARC supervisord, run with `-c <its config>` (the
+# PID file may be stale, and its PID reused); grep -z matches each argument separately.
+is_cryosparc_supervisord() { # pid
+  [ -O "/proc/$1" ] &&
+    grep -q -z -x -F /opt/cryosparc_master/config/supervisord.conf "/proc/$1/cmdline" 2>/dev/null
+}
+
+wait_for_supervisord() {
+  local -r pid_file=${cryosparc_user_path}/run/supervisord.pid
+  local pid
+  pid=$(cat "${pid_file}" 2>/dev/null) || return 0
+  [[ ${pid} =~ ^[0-9]+$ ]] || return 0
+  local -r start_s=${SECONDS}
+  while is_cryosparc_supervisord "${pid}"
+  do
+    if (( SECONDS - start_s >= 150 ))
+    then
+      echo "supervisord is still running after $((SECONDS - start_s)) s; not waiting for it" \
+        "any longer" >&2
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "Waited $((SECONDS - start_s)) s for supervisord to stop CryoSPARC's services"
+}
+
+stop_cryosparc() {
+  trap - EXIT
+  trap ':' INT TERM # don't let a second signal interrupt the shutdown
+  set +o errexit
+  cryosparcm stop
+  wait_for_supervisord
+  if [[ ${apptainer_container} == instance://* ]]
+  then
+    apptainer instance stop "${apptainer_container#instance://}"
+  fi
+  # the container's /tmp, which holds CryoSPARC's particle cache (--ssdpath=/tmp below)
+  # on the node's local disk
+  rm -rf -- "${tmpdir:?}"
+}
+trap stop_cryosparc EXIT
+trap 'exit 143' INT TERM
+
+# new if missing or empty (e.g., left by a launch that failed before creating the database);
+# stop if it can't be listed, rather than take an existing database for a new one
 if [ ! -e "${APPTAINERENV_CRYOSPARC_DB_PATH}" ]
+then
+  new_db=true
+elif ! db_entries=$(ls -A -- "${APPTAINERENV_CRYOSPARC_DB_PATH}")
+then
+  echo "error: can't list ${APPTAINERENV_CRYOSPARC_DB_PATH}" >&2
+  exit 1
+elif [ -z "${db_entries}" ]
 then
   new_db=true
 else
@@ -66,62 +438,92 @@ fi
 
 if ${new_db}
 then
+  report_v4_backup # e.g., the upgraded database was removed but its backup kept
+  # like CryoSPARC's installer; `cryosparcm start` checks its free space before creating it
+  mkdir -p "${APPTAINERENV_CRYOSPARC_DB_PATH}"
   cryosparcm start
-  # initial setup for new database
-  # Add a user account for the webapp (admin user by default)
-  cryosparcm createuser \
+else
+  # adapted from v5 `cryosparcm changeport`. The replica set member is stored as
+  # localhost:<db port>, and the port changes every session, so always fix it
+  # (idempotent; checking first costs ~1 min of retries when the port has changed).
+  cryosparcm start database
+  wait_for_database
+  cryosparcm database fixport
+  running_version=$(mongo_eval 'var c = db.config.findOne({name: "running_version"}); print(c ? c.value : "");' | tail -n 1)
+  # Same rule as `cryosparcm upgrade`: v4 and older need the upgrade (it refuses v3 and
+  # older), v5 and newer don't, and no version means CryoSPARC never set this database up
+  # (a new installation). Stop before the FCV change below if the version isn't recognized.
+  if [[ ${running_version} =~ ^v[0-4]\. ]]
+  then
+    backup_and_upgrade_database
+  elif [[ -n ${running_version} && ! ${running_version} =~ ^v[0-9]+\. ]]
+  then
+    echo "Unrecognized CryoSPARC version '${running_version}' in" \
+      "${APPTAINERENV_CRYOSPARC_DB_PATH}; stopping before upgrading it or changing its" \
+      "MongoDB feature compatibility version" >&2
+    exit 1
+  fi
+  # Raise the FCV (CRYOSPARC_MONGO_FCV, see Apptainer.def) only once the database is
+  # v5-only, and before `restart`: `cryosparcm start` also sets it, but only after the
+  # shutdown in `restart` would already have downgraded the data files. A no-op once at
+  # this FCV.
+  mongo_fcv=$(apptainer exec "${apptainer_container}" sh -c 'echo "${CRYOSPARC_MONGO_FCV:-}"')
+  if [ -z "${mongo_fcv}" ]
+  then
+    echo "CRYOSPARC_MONGO_FCV is not set in ${apptainer_image}; rebuild it from Apptainer.def" >&2
+    exit 1
+  fi
+  mongo_eval "assert.commandWorked(db.adminCommand({setFeatureCompatibilityVersion: '${mongo_fcv}'}));"
+  if [ -d "${v4_backup_dir}" ]
+  then
+    # only a report, so carry on if the record can't be read
+    report_v4_backup "$(recorded_v4_backup || true)"
+  fi
+  cryosparcm restart # which also checks the database
+fi
+
+# This user's CryoSPARC account, as an admin, with the password from the form. (`cryosparcm
+# user list` isn't usable for this: it cuts off long emails when not run in a terminal.)
+if ! ${new_db} && cryosparcm user exists --email "${email}"
+then
+  cryosparcm user resetpassword --email "${email}" --password "${cryosparc_user_password}"
+else
+  cryosparcm user create \
     --email "${email}" \
     --password "${cryosparc_user_password}" \
     --username "${APPTAINERENV_USER}" \
     --firstname "${APPTAINERENV_USER}" \
-    --lastname "${APPTAINERENV_USER}"  
-else
-# adapted from `cryosparcm changeport``
-  cryosparcm start database
-  cryosparcm checkdb > /dev/null 2>&1 || echo "Reconfiguring database." && cryosparcm fixdbport
-  cryosparcm restart
-  cryosparcm checkdb
-
-  if cryosparcm listusers | grep -w "${email}"
-  then
-    cryosparcm resetpassword --email "${email}" --password "${cryosparc_user_password}"
-  else
-    cryosparcm createuser \
-      --email "${email}" \
-      --password "${cryosparc_user_password}" \
-      --username "${APPTAINERENV_USER}" \
-      --firstname "${APPTAINERENV_USER}" \
-      --lastname "${APPTAINERENV_USER}"  
-    cryosparcm updateuser \
-      --email "${email}" \
-      --username "${APPTAINERENV_USER}" \
-      --firstname "${APPTAINERENV_USER}" \
-      --lastname "${APPTAINERENV_USER}" \
-      --admin true \
-      --password "${cryosparc_user_password}"
-  fi
+    --lastname "${APPTAINERENV_USER}" \
+    --role admin
 fi
 
+warm_up_app_sessions || echo "Warning: app_sessions warm-up failed; the first CryoSPARC login may return to the login page (log in again)" >&2
 
-# "cryosparw connect --update" doesn't work if the hostname has changed
-cryosparcm cli 'remove_scheduler_lane("default")'
-cryosparcw connect --ssdpath=/tmp --master $(uname -n) --worker $(uname -n) --port ${APPTAINERENV_CRYOSPARC_BASE_PORT}
-# Restrict CPU & memory to Slurm-allocated amount.
-# Can only be set with --update, not on initial connect:
-# https://discuss.cryosparc.com/t/error-assigning-cpus-to-worker/9875/3
-cryosparcw connect --ssdpath=/tmp --master $(uname -n) --worker $(uname -n) --port ${APPTAINERENV_CRYOSPARC_BASE_PORT} --update --cpus ${SLURM_CPUS_PER_TASK} --rams $((SLURM_MEM_PER_NODE/8000))
+# Each session runs on a different node, so drop the "default" lane (and the stale
+# worker from the previous session's hostname) before connecting this node.
+# v5 `cryosparcm cli` evaluates against the REST API client (`api`); guard against the
+# lane not existing yet (new database), since remove_lane raises NotFound in that case.
+cryosparcm cli '[api.resources.remove_lane(l.name) for l in api.resources.find_lanes() if l.name == "default"]'
+# Restrict CPU & memory to Slurm-allocated amount (v5 accepts these on initial connect)
+cryosparcw connect --ssdpath=/tmp --master $(uname -n) --worker $(uname -n) --port ${APPTAINERENV_CRYOSPARC_BASE_PORT} --cpus ${SLURM_CPUS_PER_TASK} --rams $(( SLURM_MEM_PER_NODE >= 8000 ? SLURM_MEM_PER_NODE / 8000 : 1 )) "${connect_gpu_args[@]}"
+
+# Tell after.sh that CryoSPARC is ready to use: the web app opens its port during
+# `cryosparcm start`/`restart`, before the user account and worker are set up above.
+touch "$(dirname "$0")/cryosparc_started"
 
 
 # https://guide.cryosparc.com/setup-configuration-and-management/software-system-guides/guide-installation-testing-with-cryosparcm-test
 # doesn't take long to run; enabled to serve as a sanity check
 APPTAINERENV_TERM=dumb cryosparcm test install
-##### uncomment below to test gpu / tensorflow / pytorch (after creating a project)
+##### uncomment below to test gpu / pytorch (after creating a project; v5 has no tensorflow test)
 #CRYOSPARC_TEST_PROJECT=P2 # create this project before testing
-#APPTAINERENV_TERM=dumb cryosparcm test workers ${CRYOSPARC_TEST_PROJECT} --test gpu --test-tensorflow --test-pytorch
+#APPTAINERENV_TERM=dumb cryosparcm test workers ${CRYOSPARC_TEST_PROJECT} --test gpu --test-pytorch
 ##### uncomment above to test
 
 # FIXME
 cryosparcm status
 
 # TODO: wait until cryosparcm's python process exits instead
-sleep infinity
+# (backgrounded so the TERM trap runs immediately rather than after sleep exits)
+sleep infinity &
+wait $!

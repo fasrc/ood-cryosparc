@@ -1,5 +1,49 @@
-# Find available port to run server on
-port=$(find_port localhost 7000 11000 )
+# Stop CryoSPARC cleanly before the time limit: submit.yml.erb has Slurm send USR1 to this
+# (batch) shell alone ~5 min before the limit, and clean_up sources clean.sh to stop
+# CryoSPARC while its container is still intact. Without this trap, USR1 would kill this
+# shell and end the job abruptly.
+trap 'clean_up 0' USR1
+# The Delete button (scancel) and the time limit itself send SIGTERM to every process in
+# the job at once. If CryoSPARC runs with plain `apptainer exec` (kernel-mounted image; see
+# script.sh.erb), supervisord and mongod get it too and shut down on their own; if it runs
+# in an Apptainer instance, the instance (and mongod) dies immediately, and mongod
+# recovers from its journal on the next launch.
+trap 'clean_up 143' TERM
+
+# A requeued job (e.g., after a node failure or preemption) runs again in this session
+# directory, so remove the previous run's files that mark the session ready: those
+# script.sh writes for after.sh, and OOD's connection.yml (written once after.sh returns),
+# whose presence makes OOD show the session as running, with the previous node and port.
+rm -f "${BASH_SOURCE[0]%/*}"/{cryosparc_started,cryosparc_backup.tsv,connection.yml}
+
+# Echo a random base port in [min_port, max_port - count + 1] for which ports base through
+# base + count - 1 are all unused on host when checked (uses OOD's port_used helper, like
+# find_port; nothing reserves them).
+find_port_block() {
+  local -r host=$1 min_port=$2 max_port=$3 count=$4
+  local base offset
+  for base in $(shuf -i "${min_port}-$((max_port - count + 1))")
+  do
+    for ((offset = 0; offset < count; offset++))
+    do
+      port_used "${host}:$((base + offset))"
+      case $? in
+        0) continue 2 ;; # in use
+        1) ;; # unused
+        *) echo "error: can't check whether ports are in use (port_used found no working method)" >&2
+           return 1 ;;
+      esac
+    done
+    echo "${base}"
+    return 0
+  done
+  echo "error: no ${count} consecutive free ports in ${min_port}..${max_port}" >&2
+  return 1
+}
+
+# CryoSPARC v5 listens on ${port} through ${port}+9 (the *_port properties in
+# models/settings.py: app, database, API, ..., job debug).
+port=$(find_port_block localhost 7000 11000 10) || clean_up 1
 
 echo "The hostname is: $host"
 echo "The port is: $port"
