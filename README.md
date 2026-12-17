@@ -217,8 +217,10 @@ If the first login after a launch returns to the login page but the second one w
 2. **walltime**: restart on the same database, stopped by the time-limit signal
 3. **instance**: restart forced into Apptainer instance mode, then **Delete**
 4. **recover**: restart after the previous session's unclean database shutdown, then **Delete**
+5. **leftover**: restart; leaves jobs behind as if the session had ended without warning while they were running or queued: one running (its processes killed after CryoSPARC's scheduler is stopped), one queued to the lane, and one queued to the session's node; then **Delete**
+6. **relaunch**: restart on another node with those jobs left over, then **Delete**
 
-For each session it checks that the session becomes ready, that the first login works, and that `cryosparcm test install` passes. It also checks that MongoDB shuts down cleanly at the time limit, and that **Delete** gives it until Slurm's `KillWait` to shut down (outside instance mode). Results are printed as [TAP](https://testanything.org/).
+For each session it checks that the session becomes ready, that the first login works, and that `cryosparcm test install` passes. It also checks that MongoDB shuts down cleanly at the time limit, that **Delete** gives it until Slurm's `KillWait` to shut down (outside instance mode), and that **relaunch** marks the job left running as failed and runs the jobs left queued on its own worker. Results are printed as [TAP](https://testanything.org/).
 
 ```bash
 # license ID from the environment, or -l <an OOD session's script.sh>
@@ -226,7 +228,7 @@ read -rs CRYOSPARC_LICENSE_ID && export CRYOSPARC_LICENSE_ID
 IMAGE=/path/to/cryosparc.sif test/run.sh /shared/storage/ood-cryosparc-test/run1
 ```
 
-`IMAGE` defaults to `apptainer_image` in `template/script.sh.erb`. `PARTITION`, `CPUS`, `MEM`, and `GPUS` set the job resources (defaults: `test`, 4, 32G, 0). It takes about 20–30 minutes plus queue time, and waits on files rather than polling Slurm. A license ID can only be used by one running CryoSPARC instance at a time, so don't run it while a CryoSPARC session with the same license is running. It doesn't test the OOD form or session page, processing jobs beyond the launch test, or upgrading a v4 database.
+`IMAGE` defaults to `apptainer_image` in `template/script.sh.erb`. `PARTITION`, `CPUS`, `MEM`, and `GPUS` set the job resources (defaults: `test`, 4, 32G, 0). It takes about 20–35 minutes plus queue time, and waits on files rather than polling Slurm. A license ID can only be used by one running CryoSPARC instance at a time, so don't run it while a CryoSPARC session with the same license is running. It doesn't test the OOD form or session page, processing jobs (only CryoSPARC's test jobs), or upgrading a v4 database.
 
 ### CryoSPARC's validation workflow
 

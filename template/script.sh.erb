@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 
-set -o errexit -o nounset -o pipefail -o xtrace
+set -o errexit -o nounset -o pipefail
 
 readonly apptainer_image=/n/sw/singularity_images/OOD/cryosparc/cryosparc_v5.1.3.sif # CUSTOMIZE
 # CryoSPARC license
 #
 export APPTAINERENV_CRYOSPARC_LICENSE_ID="<%= context.cryosparc_license %>"
+# Trace commands in output.log from here on, except those with the license ID (above) or the
+# password from the form (below), since users share output.log when they ask for help.
+set -o xtrace
 export APPTAINERENV_CRYOSPARC_DB_ENABLE_AUTH=false
 export APPTAINERENV_CRYOSPARC_FORCE_HOSTNAME=true
 export APPTAINERENV_CRYOSPARC_BASE_PORT=${port} # ${port}...${port}+9 will be used (see before.sh.erb)
@@ -436,6 +439,7 @@ else
   new_db=false
 fi
 
+leftover_jobs= # "<project> <job> <status>" lines; see below
 if ${new_db}
 then
   report_v4_backup # e.g., the upgraded database was removed but its backup kept
@@ -479,31 +483,84 @@ else
     # only a report, so carry on if the record can't be read
     report_v4_backup "$(recorded_v4_backup || true)"
   fi
+  # Each session runs on its own node, so take earlier sessions' workers out of the
+  # "default" lane before `restart` starts the job scheduler; otherwise it launches jobs
+  # queued there on a node that's gone (or on this node, before `cryosparcw connect` below
+  # sets the resources this session has). The lane itself stays, so jobs queued to it stay
+  # queued and run on this session's worker once it's connected. (CryoSPARC's startup
+  # pauses any Live session left running, which takes its streaming jobs out of the queue,
+  # but not its preprocessing workers: those stay queued, though no longer in the session.)
+  # A job queued to a specific node or GPU of an earlier session's allocation is queued to
+  # the lane instead, since the scheduler would mark it failed for want of its node. (It's
+  # queued to a node if queued_to_hostname is a node name; CryoSPARC reads a boolean there,
+  # from older versions, as no node.)
+  # Jobs active on the lane or on the master (no lane) are left over from an earlier
+  # session: their processes ended with its Slurm job, and this session holds the folder's
+  # lock. (External jobs, of type "snowflake", have no process; they're left as they are.)
+  # Clear their process IDs and heartbeat, so that CryoSPARC doesn't kill those PIDs (over
+  # ssh to the earlier node, or on this node, where they may now be other processes): its
+  # startup kills the active streaming jobs of a Live session it pauses, and its heartbeat
+  # monitor kills jobs whose heartbeat is overdue. List them, to mark them failed below; any
+  # that aren't are listed again by the next session. Deleted jobs aren't listed (or
+  # unpinned): the API can't find them.
+  leftover_jobs=$(mongo_eval '
+    var active = {queued_to_lane: {$in: ["default", null]}, "spec.type": {$ne: "snowflake"},
+      status: {$in: ["launched", "started", "running", "waiting"]}};
+    var pinned = {queued_to_lane: "default", status: "queued", queued_to_hostname: {$type: "string", $ne: ""},
+      deleted: {$ne: true}};
+    var pinned_jobs = db.jobs.find(pinned, {project_uid: 1, uid: 1, queued_to_hostname: 1}).toArray();
+    db.jobs.updateMany(pinned, {$set: {queued_to_hostname: null, queued_to_gpu: null}}); // throws on error
+    pinned_jobs.forEach(function(j) {
+      print("Queued " + j.project_uid + " " + j.uid + " to lane default instead of node " + j.queued_to_hostname +
+        " (of an earlier session)");
+    });
+    db.jobs.updateMany(active, {$set: {PID_main: null, PID_monitor: null, PID_workers: [], heartbeat_at: null}});
+    db.sched_config.updateOne({name: "targets"}, {$pull: {value: {lane: "default"}}, $set: {updated_at: new Date()}});
+    var listed = Object.assign({deleted: {$ne: true}}, active);
+    db.jobs.find(listed, {project_uid: 1, uid: 1, status: 1}).forEach(function(j) {
+      print(j.project_uid + " " + j.uid + " " + j.status);
+    });')
+  grep '^Queued ' <<<"${leftover_jobs}" || true # for the session log
   cryosparcm restart # which also checks the database
 fi
 
 # This user's CryoSPARC account, as an admin, with the password from the form. (`cryosparcm
 # user list` isn't usable for this: it cuts off long emails when not run in a terminal.)
+# The commands with the password run untraced, in a subshell; CryoSPARC's output says which ran.
 if ! ${new_db} && cryosparcm user exists --email "${email}"
 then
-  cryosparcm user resetpassword --email "${email}" --password "${cryosparc_user_password}"
+  (set +o xtrace; cryosparcm user resetpassword --email "${email}" --password "${cryosparc_user_password}")
 else
+  (set +o xtrace
   cryosparcm user create \
     --email "${email}" \
     --password "${cryosparc_user_password}" \
     --username "${APPTAINERENV_USER}" \
     --firstname "${APPTAINERENV_USER}" \
     --lastname "${APPTAINERENV_USER}" \
-    --role admin
+    --role admin)
 fi
 
 warm_up_app_sessions || echo "Warning: app_sessions warm-up failed; the first CryoSPARC login may return to the login page (log in again)" >&2
 
-# Each session runs on a different node, so drop the "default" lane (and the stale
-# worker from the previous session's hostname) before connecting this node.
-# v5 `cryosparcm cli` evaluates against the REST API client (`api`); guard against the
-# lane not existing yet (new database), since remove_lane raises NotFound in that case.
-cryosparcm cli '[api.resources.remove_lane(l.name) for l in api.resources.find_lanes() if l.name == "default"]'
+# Mark the jobs left over active (listed before `restart` above) failed through the API
+# (v5 `cryosparcm cli` evaluates a Python expression with the API client as `api`); the
+# error message goes in the job's event log. Each job is changed only if it still has the
+# status it had then, since CryoSPARC's startup marks a paused Live session's active
+# streaming jobs killed. (The check and the change are separate requests, but nothing else
+# changes these jobs now: the scheduler only launches queued jobs, and the heartbeat
+# monitor skips jobs with no heartbeat.) Prints the job's new status, or "unchanged". If a
+# change fails, warn rather than stop the session; the next session tries again.
+while read -r -u 3 project_uid job_uid status
+do
+  [[ ${project_uid} =~ ^P[0-9]+$ && ${job_uid} =~ ^J[0-9]+$ &&
+    ${status} =~ ^(launched|started|running|waiting)$ ]] || continue
+  job_args="\"${project_uid}\", \"${job_uid}\"" # as Python arguments
+  if ! cryosparcm cli "api.jobs.mark_failed(${job_args}, error=\"This job was ${status} when its CryoSPARC session ended, so the next session marked it as failed. Clear it to run it again.\").status if api.jobs.find_one(${job_args}).status == \"${status}\" else \"unchanged\""
+  then
+    echo "Warning: CryoSPARC returned an error marking ${project_uid} ${job_uid} as failed (it was ${status} when an earlier session ended); if it isn't failed now, mark it as failed in CryoSPARC" >&2
+  fi
+done 3<<<"${leftover_jobs}"
 # Restrict CPU & memory to Slurm-allocated amount (v5 accepts these on initial connect)
 cryosparcw connect --ssdpath=/tmp --master $(uname -n) --worker $(uname -n) --port ${APPTAINERENV_CRYOSPARC_BASE_PORT} --cpus ${SLURM_CPUS_PER_TASK} --rams $(( SLURM_MEM_PER_NODE >= 8000 ? SLURM_MEM_PER_NODE / 8000 : 1 )) "${connect_gpu_args[@]}"
 
@@ -521,7 +578,9 @@ APPTAINERENV_TERM=dumb cryosparcm test install
 ##### uncomment above to test
 
 # FIXME
-cryosparcm status
+# (When this user owns CryoSPARC's config folder, as in instance mode, it shows config.sh's
+# settings, including the license ID, which output.log shouldn't.)
+cryosparcm status | sed 's/\(export CRYOSPARC_LICENSE_ID=\).*/\1(not shown)/'
 
 # TODO: wait until cryosparcm's python process exits instead
 # (backgrounded so the TERM trap runs immediately rather than after sleep exits)
